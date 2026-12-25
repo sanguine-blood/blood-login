@@ -18,7 +18,9 @@ pub fn logout(
         }
         let secret_str = target_secret.reveal()
         defer std.text.zeroize(mut secret_str)
-        let secrets = collect_provider_secrets(provider, [secret_str.clone()])
+        let acc_str = tok.access.reveal()
+        defer std.text.zeroize(mut acc_str)
+        let secrets = collect_provider_secrets(provider, [secret_str.clone(), acc_str.clone()])
         defer wipe_str_vec(mut secrets)
         let pairs: Vec<(str, str)> = [
             ("token", secret_str.clone()),

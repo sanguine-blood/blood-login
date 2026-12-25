@@ -145,6 +145,26 @@ priv fn parse_error_member(
     }
 }
 
+priv fn json_obj_first_non_null(keys: [str], values: [std.json.Value], wanted: str) -> Option<std.json.Value> {
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0u64..n {
+        if keys[i] == wanted && !(values[i] is .Null) {
+            return .Some(values[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn json_obj_first_nonempty_str(keys: [str], values: [std.json.Value], wanted: str) -> Option<str> {
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0u64..n {
+        if keys[i] == wanted && values[i] is .Str { value } && !value.is_empty() {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
 priv fn parse_oauth_error_from_obj(
     status: u16,
     keys: [str],
@@ -152,15 +172,15 @@ priv fn parse_oauth_error_from_obj(
     allow_top_code_on_2xx: bool,
     secrets: [str],
 ) -> Option<ClassifiedError> {
-    let top_desc = json_obj_str(keys, values, "error_description")
-        ?? json_obj_str(keys, values, "message")
-        ?? json_obj_str(keys, values, "description")
+    let top_desc = json_obj_first_nonempty_str(keys, values, "error_description")
+        ?? json_obj_first_nonempty_str(keys, values, "message")
+        ?? json_obj_first_nonempty_str(keys, values, "description")
         ?? ""
-    if json_obj_get(keys, values, "error") is .Some(err_val) && !(err_val is .Null) {
+    if json_obj_first_non_null(keys, values, "error") is .Some(err_val) {
         return .Some(parse_error_member(status, err_val, keys, values, top_desc, secrets))
     }
     let allow_top_code = status < 200u16 || status >= 300u16 || allow_top_code_on_2xx
-    if allow_top_code && json_obj_str(keys, values, "code") is .Some(raw_code) && !raw_code.is_empty() {
+    if allow_top_code && json_obj_first_nonempty_str(keys, values, "code") is .Some(raw_code) {
         return .Some(make_classified_oauth_error(status, raw_code, top_desc, secrets))
     }
     .None

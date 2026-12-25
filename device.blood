@@ -58,10 +58,6 @@ priv fn parse_device_timings(ks: [str], vs: [std.json.Value]) -> (u64, u64) fail
     (expires_in_secs, interval_secs)
 }
 
-priv fn text_leaks_secret(text: str, secrets: [str]) -> bool {
-    redact_text(text, secrets) != sanitize_text(text)
-}
-
 priv fn parse_device_auth_response(status: u16, body: str, secrets: [str]) -> DeviceAuthResponse fails { Error } {
     if status >= 300u16 && status < 400u16 {
         fail Error.Http { detail: "device endpoint redirect refused (HTTP $status)" }
@@ -90,9 +86,9 @@ priv fn parse_device_auth_response(status: u16, body: str, secrets: [str]) -> De
         _ => fail Error.Protocol { detail: "device authorization response missing user_code" }
     }
     let (verification_uri, verification_uri_complete) = parse_device_verification_uris(ks, vs)?
-    let complete_leaks = verification_uri_complete is .Some(u) && text_leaks_secret(u, all_secrets.view_of())
-    if text_leaks_secret(user_code, all_secrets.view_of())
-        || text_leaks_secret(verification_uri, all_secrets.view_of())
+    let complete_leaks = verification_uri_complete is .Some(u) && text_contains_secret(u, all_secrets.view_of())
+    if text_contains_secret(user_code, all_secrets.view_of())
+        || text_contains_secret(verification_uri, all_secrets.view_of())
         || complete_leaks
     {
         fail Error.Protocol { detail: "device authorization response contains secret in prompt field" }

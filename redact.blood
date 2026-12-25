@@ -1,0 +1,292 @@
+/// Text sanitization and linear-time non-reentrant secret redaction across raw, percent-encoded, and form-encoded representations.
+namespace login
+
+priv struct AcNode {
+    priv edges: Vec<(u8, u64)> = []
+    priv fail: u64 = 0u64
+    priv max_len: u64 = 0u64
+}
+
+priv struct DecodedView {
+    priv bytes: Vec<u8>
+    priv starts: Vec<u64>
+    priv ends: Vec<u64>
+}
+
+priv fn wipe_decoded_view(mut v: DecodedView) from {} {
+    std.crypto.Wipe.wipe_in_place(mut v.bytes)
+    v.starts.clear()
+    v.ends.clear()
+}
+
+priv fn wipe_ac_trie(mut nodes: Vec<AcNode>, mut root_next: Vec<u64>) from {} {
+    for node in mut nodes {
+        for edge in mut node.edges {
+            edge = (0u8, 0u64)
+        }
+        node.edges.clear()
+        node.fail = 0u64
+        node.max_len = 0u64
+    }
+    nodes.clear()
+    for slot in mut root_next { slot = 0u64 }
+    root_next.clear()
+}
+
+/// Removes ASCII control characters (0x00..0x1F, 0x7F), Unicode C1 controls (U+0080..U+009F), Unicode Bidi formatting controls, and Unicode line/paragraph separators so untrusted text cannot inject terminal escapes, newlines, or Trojan-Source spoofing.
+priv fn sanitize_text(text: str) -> str from {} {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for ch in text.chars() {
+        if is_unsafe_char(ch) { continue }
+        push_utf8_char(mut out, ch)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_unsafe_char(ch: u32) -> bool from {} {
+    ch < 0x20u32
+        || ch == 0x7Fu32
+        || (ch >= 0x80u32 && ch <= 0x9Fu32)
+        || ch == 0x061Cu32
+        || ch == 0x200Eu32
+        || ch == 0x200Fu32
+        || ch == 0x2028u32
+        || ch == 0x2029u32
+        || (ch >= 0x202Au32 && ch <= 0x202Eu32)
+        || (ch >= 0x2066u32 && ch <= 0x2069u32)
+}
+
+/// Returns `true` if `url` contains ASCII whitespace/controls or Unicode Bidi/C1 unsafe characters.
+priv fn has_unsafe_url_chars(url: str) -> bool from {} {
+    for ch in url.chars() {
+        if ch <= 0x20u32 || is_unsafe_char(ch) { return true }
+    }
+    false
+}
+
+priv fn wipe_str_vec(mut xs: Vec<str>) from {} {
+    for x in mut xs {
+        std.text.zeroize(mut x)
+    }
+    xs.clear()
+}
+
+priv fn push_utf8_char(mut out: std.bytes.Bytes, ch: u32) from {} {
+    if ch < 0x80u32 {
+        out.push_byte(ch.to_u8())
+    } else if ch < 0x800u32 {
+        out.push_byte((0xC0u32 | (ch >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    } else if ch < 0x10000u32 {
+        out.push_byte((0xE0u32 | (ch >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (ch >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((ch >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> from {} {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn ac_edge(nodes: [AcNode], root_next: [u64], state: u64, b: u8) -> u64 from {} {
+    if state == 0u64 { return root_next[b.to_u64()] }
+    for e in nodes[state].edges {
+        if e.0 == b { return e.1 }
+    }
+    0u64
+}
+
+priv fn ac_insert(mut nodes: Vec<AcNode>, mut root_next: Vec<u64>, pat: str) from {} {
+    let cur: u64 = 0u64
+    for i in 0u64..pat.len() {
+        let b = pat.byte(i)
+        let nxt = ac_edge(nodes.view_of(), root_next.view_of(), cur, b)
+        if nxt == 0u64 {
+            let new_id = nodes.len()
+            nodes.push(AcNode {})
+            nodes[cur].edges.push((b, new_id))
+            if cur == 0u64 { root_next[b.to_u64()] = new_id }
+            cur = new_id
+        } else {
+            cur = nxt
+        }
+    }
+    if pat.len() > nodes[cur].max_len {
+        nodes[cur].max_len = pat.len()
+    }
+}
+
+priv fn ac_build_links(mut nodes: Vec<AcNode>, root_next: [u64]) from {} {
+    let queue: Vec<u64> = []
+    for e in nodes[0u64].edges {
+        nodes[e.1].fail = 0u64
+        queue.push(e.1)
+    }
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1u64
+        let edge_count = nodes[u].edges.len()
+        for ei in 0u64..edge_count {
+            let (b, v) = nodes[u].edges[ei]
+            let f = nodes[u].fail
+            while f != 0u64 && ac_edge(nodes.view_of(), root_next, f, b) == 0u64 {
+                f = nodes[f].fail
+            }
+            let target = ac_edge(nodes.view_of(), root_next, f, b)
+            nodes[v].fail = target
+            if nodes[target].max_len > nodes[v].max_len {
+                nodes[v].max_len = nodes[target].max_len
+            }
+            queue.push(v)
+        }
+    }
+}
+
+priv fn ac_step(nodes: [AcNode], root_next: [u64], state: u64, b: u8) -> u64 from {} {
+    let s = state
+    while s != 0u64 && ac_edge(nodes, root_next, s, b) == 0u64 {
+        s = nodes[s].fail
+    }
+    ac_edge(nodes, root_next, s, b)
+}
+
+priv fn ac_scan_raw(nodes: [AcNode], root_next: [u64], clean: str, mut diff: Vec<i64>) -> bool from {} {
+    let state: u64 = 0u64
+    let matched = false
+    for i in 0u64..clean.len() {
+        state = ac_step(nodes, root_next, state, clean.byte(i))
+        let ml = nodes[state].max_len
+        if ml > 0u64 {
+            diff[i + 1u64 - ml] += 1i64
+            diff[i + 1u64] -= 1i64
+            matched = true
+        }
+    }
+    matched
+}
+
+priv fn decode_percent_view(clean: str, plus_as_space: bool) -> DecodedView from {} {
+    let bytes: Vec<u8> = []
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < clean.len() {
+        let b = clean.byte(i)
+        if b == '%' && i + 2u64 < clean.len() {
+            if hex_nibble(clean.byte(i + 1u64)) is .Some(h1) && hex_nibble(clean.byte(i + 2u64)) is .Some(h2) {
+                bytes.push((h1 << 4u8) | h2)
+                starts.push(i)
+                ends.push(i + 3u64)
+                i += 3u64
+                continue
+            }
+        }
+        bytes.push(if plus_as_space && b == '+' { ' ' } else { b })
+        starts.push(i)
+        ends.push(i + 1u64)
+        i += 1u64
+    }
+    DecodedView { bytes, starts, ends }
+}
+
+priv fn ac_scan_decoded(nodes: [AcNode], root_next: [u64], view: DecodedView, mut diff: Vec<i64>) -> bool from {} {
+    let state: u64 = 0u64
+    let matched = false
+    for k in 0u64..view.bytes.len() {
+        state = ac_step(nodes, root_next, state, view.bytes[k])
+        let ml = nodes[state].max_len
+        if ml > 0u64 {
+            let s = view.starts[k + 1u64 - ml]
+            let e = view.ends[k]
+            diff[s] += 1i64
+            diff[e] -= 1i64
+            matched = true
+        }
+    }
+    matched
+}
+
+priv fn populate_ac_secrets(mut nodes: Vec<AcNode>, mut root_next: Vec<u64>, secrets: [str], max_len: u64) -> bool from {} {
+    let added = false
+    for sec in secrets {
+        if !sec.is_empty() && sec.len() <= max_len {
+            ac_insert(mut nodes, mut root_next, sec)
+            added = true
+        }
+        let clean_sec = sanitize_text(sec)
+        defer std.text.zeroize(mut clean_sec)
+        if !clean_sec.is_empty() && clean_sec != sec && clean_sec.len() <= max_len {
+            ac_insert(mut nodes, mut root_next, clean_sec)
+            added = true
+        }
+    }
+    added
+}
+
+priv fn apply_redaction_mask(clean: str, diff: [i64]) -> str from {} {
+    let out = std.bytes.Bytes.with_capacity(clean.len())
+    let depth: i64 = 0i64
+    let in_secret = false
+    for i in 0u64..clean.len() {
+        depth += diff[i]
+        if depth > 0i64 {
+            if !in_secret {
+                out.push_str("<secret>")
+                in_secret = true
+            }
+        } else {
+            in_secret = false
+            out.push_byte(clean.byte(i))
+        }
+    }
+    out.to_str() ?? clean.clone()
+}
+
+priv fn redact_text_with_flag(text: str, secrets: [str]) -> (str, bool) from {} {
+    let clean = sanitize_text(text)
+    if clean.is_empty() || secrets.is_empty() {
+        return (clean, false)
+    }
+    let nodes: Vec<AcNode> = [AcNode {}]
+    let root_next: Vec<u64> = []
+    for _ in 0u64..256u64 { root_next.push(0u64) }
+    defer wipe_ac_trie(mut nodes, mut root_next)
+    if !populate_ac_secrets(mut nodes, mut root_next, secrets, clean.len()) {
+        return (clean, false)
+    }
+    ac_build_links(mut nodes, root_next.view_of())
+    let diff: Vec<i64> = []
+    for _ in 0u64..(clean.len() + 1u64) { diff.push(0i64) }
+    let matched = ac_scan_raw(nodes.view_of(), root_next.view_of(), clean, mut diff)
+    if clean.contains("%") {
+        let comp = decode_percent_view(clean, false)
+        defer wipe_decoded_view(mut comp)
+        if ac_scan_decoded(nodes.view_of(), root_next.view_of(), comp, mut diff) { matched = true }
+    }
+    if clean.contains("+") {
+        let form = decode_percent_view(clean, true)
+        defer wipe_decoded_view(mut form)
+        if ac_scan_decoded(nodes.view_of(), root_next.view_of(), form, mut diff) { matched = true }
+    }
+    if !matched { return (clean, false) }
+    (apply_redaction_mask(clean, diff.view_of()), true)
+}
+
+/// Sanitizes `text` and non-reentrantly replaces any non-empty secret (in raw, arbitrary percent-encoded `%HH`, or form `+` forms) with `<secret>` in linear time.
+priv fn redact_text(text: str, secrets: [str]) -> str from {} {
+    redact_text_with_flag(text, secrets).0
+}
+
+/// Returns `true` if `text` contains any secret in `secrets` (raw, arbitrary percent-encoded, or form-encoded), even when the secret equals `"<secret>"`.
+priv fn text_contains_secret(text: str, secrets: [str]) -> bool from {} {
+    redact_text_with_flag(text, secrets).1
+}

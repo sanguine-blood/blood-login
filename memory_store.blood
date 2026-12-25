@@ -11,7 +11,7 @@ pub layer CoordinatedStore(): Store needs { Store } {
     }
 
     fn save(account: str, token: Token) fails { Error } {
-        Store.save(account, token)?
+        Store.save(account, Token { id: .None, ..token.clone() })?
         hub_clear_dead(coord_hub, account)
     }
 
@@ -28,9 +28,17 @@ pub layer CoordinatedStore(): Store needs { Store } {
     fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
         let modified = false
         let res = Store.update(account, { cur =>
-            let act = change(cur)
-            if !(act is .Keep) { modified = true }
-            act
+            match change(cur) {
+                .Keep => .Keep
+                .Save { token } => {
+                    modified = true
+                    .Save { token: Token { id: .None, ..token } }
+                }
+                .Remove => {
+                    modified = true
+                    .Remove
+                }
+            }
         })?
         if modified { hub_clear_dead(coord_hub, account) }
         res
@@ -52,12 +60,18 @@ pub layer CoordinatedStore(): Store needs { Store } {
         hub_mark_dead(coord_hub, account, rt, reason)
     }
     fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
-        let cur = Store.load(account)?
-        if cur is .Some(latest) && latest == expected && !reason.is_empty() {
-            hub_mark_dead(coord_hub, account, rt, reason)
-        }
-        cur
+        Store.update(account, { cur =>
+            if cur is .Some(latest) && latest == expected && !reason.is_empty() {
+                hub_mark_dead(coord_hub, account, rt, reason)
+            }
+            .Keep
+        })?
     }
+    fn refresh_epoch(account: str) -> u64 { Store.refresh_epoch(account) }
+    fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) {
+        Store.record_refresh_commit(account, replaced_hash, new_hash)
+    }
+    fn read_refresh_commit(account: str) -> RefreshCommit { Store.read_refresh_commit(account) }
 }
 
 priv struct MemStoreState {

@@ -2,11 +2,23 @@
 namespace login
 
 /// An explicit HTTP origin (`scheme`, `host`, and effective `port`) allowed to receive an account's bearer token.
-@derive(std.Eq, std.Show)
+@derive(std.Eq)
 pub struct Origin {
     pub scheme: str
     pub host: str
     pub port: u16
+}
+
+impl std.Show for Origin {
+    fn show(o: Origin, mut s: str) {
+        s.push("Origin { scheme: ")
+        s.push(sanitize_text(o.scheme))
+        s.push(", host: ")
+        s.push(sanitize_text(o.host))
+        s.push(", port: ")
+        s.push(std.text.show(o.port))
+        s.push(" }")
+    }
 }
 
 priv fn ascii_lower(s: str) -> str {
@@ -98,7 +110,7 @@ pub struct AuthorizedConfig {
 impl std.Show for AuthorizedConfig {
     fn show(c: AuthorizedConfig, mut s: str) {
         s.push("AuthorizedConfig { provider: ")
-        s.push(std.text.show(c.provider))
+        s.push(sanitize_text(std.text.show(c.provider)))
         s.push(", account: ")
         s.push(sanitize_text(c.account))
         s.push(", origins: ")

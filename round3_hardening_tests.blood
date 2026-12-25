@@ -1,0 +1,399 @@
+/// Adversarial regression tests for non-reentrant linear redaction, arbitrary percent-encoding, refresh access redaction, cross-process refresh commit coordination, atomic CoordinatedStore dead-marking, duplicate error keys, FileStore write validation, Show sanitization, redirect path ASCII enforcement, and cancelled locked logout.
+namespace login
+
+priv struct CustomStoreInner {
+    priv entries: Vec<(str, Token)> = []
+    priv saw_non_none_id: bool = false
+    priv inject_on_load: Option<(str, Token)> = .None
+}
+
+priv fn close_custom_shared(move s: std.sync.Shared<std.sync.Mutex<CustomStoreInner>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer InterleavingCustomStore(move state: std.sync.Shared<std.sync.Mutex<CustomStoreInner>>): Store {
+    defer close_custom_shared(move state)
+
+    fn load(account: str) -> Option<Token> fails { Error } {
+        state.with_mutex { mut st =>
+            let cur: Option<Token> = match st.entries.find_index({ e => e.0 == account }) {
+                .Some(i) => .Some(st.entries[i].1.clone())
+                .None => .None
+            }
+            let inj = st.inject_on_load.clone()
+            if inj is .Some((acct, tok)) && acct == account {
+                st.inject_on_load = .None
+                match st.entries.find_index({ e => e.0 == acct }) {
+                    .Some(i) => st.entries[i].1 = tok.clone()
+                    .None => st.entries.push((acct.clone(), tok.clone()))
+                }
+            }
+            cur
+        }
+    }
+
+    fn save(account: str, token: Token) fails { Error } {
+        state.with_mutex { mut st =>
+            if token.id is .Some(_) { st.saw_non_none_id = true }
+            match st.entries.find_index({ e => e.0 == account }) {
+                .Some(i) => st.entries[i].1 = token.clone()
+                .None => st.entries.push((account.clone(), token.clone()))
+            }
+        }
+    }
+
+    fn remove(account: str) -> bool fails { Error } {
+        state.with_mutex { mut st =>
+            match st.entries.find_index({ e => e.0 == account }) {
+                .Some(i) => st.entries.try_remove(i) is .Some(_)
+                .None => false
+            }
+        }
+    }
+
+    fn list() -> Vec<AccountInfo> fails { Error } { [] }
+
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        state.with_mutex { mut st =>
+            let idx_opt = st.entries.find_index({ e => e.0 == account })
+            let cur: Option<Token> = match idx_opt {
+                .Some(i) => .Some(st.entries[i].1.clone())
+                .None => .None
+            }
+            match change(cur.clone()) {
+                .Keep => cur
+                .Save { token } => {
+                    if token.id is .Some(_) { st.saw_non_none_id = true }
+                    match idx_opt {
+                        .Some(i) => st.entries[i].1 = token.clone()
+                        .None => st.entries.push((account.clone(), token.clone()))
+                    }
+                    .Some(token)
+                }
+                .Remove => {
+                    if idx_opt is .Some(i) { let _ = st.entries.try_remove(i) }
+                    .None
+                }
+            }
+        }
+    }
+}
+
+test "redact_text is non-reentrant, catches arbitrary percent-encoding, and stays linear under adversarial inputs" {
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+
+    // 1. Self-referential / substring-of-<secret> secrets never corrupt `<secret>` or expand exponentially.
+    assert redact_text("e", ["e"]) == "<secret>"
+    assert redact_text("bad tok_live_987654", ["tok_live_987654", "sec", "e", "<secret>"]) == "bad <secret>"
+    assert redact_text("prefix_SECRET", ["prefix_", "fix_SECRET"]) == "<secret>"
+
+    // 2. Arbitrary valid percent-encoding of unreserved bytes and mixed literal/escaped/form forms.
+    assert redact_text("echo %61%62%63", ["abc"]) == "echo <secret>"
+    assert redact_text("mixed %61%2f%62 and %61+%62", ["a/b", "a b"]) == "mixed <secret> and <secret>"
+    let r_pct = try parse_token_response(
+        400u16,
+        "{\"error\":\"invalid_request\",\"error_description\":\"echo %61%62%63\",\"access_token\":\"abc\"}",
+        now,
+        [],
+    )
+    assert r_pct is .Err(e) && !std.text.show(e).contains("%61%62%63") && std.text.show(e).contains("<secret>")
+
+    // 3. Device prompt leak detection rejects arbitrary percent-encoded device_code and literal `<secret>`.
+    let dev_pct = try parse_device_auth_response(
+        200u16,
+        "{\"device_code\":\"abc\",\"user_code\":\"U1\",\"verification_uri\":\"https://a.test/dev?x=%61%62%63\",\"expires_in\":300}",
+        [],
+    )
+    assert dev_pct is .Err(.Protocol { .. })
+    let dev_lit = try parse_device_auth_response(
+        200u16,
+        "{\"device_code\":\"<secret>\",\"user_code\":\"<secret>\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":300}",
+        [],
+    )
+    assert dev_lit is .Err(.Protocol { .. })
+
+    // 4. Adversarial duplicate `"e"` bomb (2000 copies) and 2000 distinct secrets against 20 KiB text stay fast and bounded.
+    let bomb = std.bytes.Bytes.with_capacity(48_000u64)
+    bomb.push_str("{\"error\":\"e\",\"error_description\":\"saw e\"")
+    for _ in 0u64..2000u64 {
+        bomb.push_str(",\"access_token\":\"e\"")
+    }
+    bomb.push_byte('}')
+    let bomb_str = bomb.to_str()?
+    let r_bomb = try parse_token_response(400u16, bomb_str, now, [])
+    assert r_bomb is .Err(.OAuth { code: "<secret>", description: "saw <secret>", .. })
+
+    let many_secs: Vec<str> = []
+    for i in 0u64..2000u64 {
+        many_secs.push("id_tok_${i}_xyz")
+    }
+    let big_desc = std.bytes.Bytes.with_capacity(24_000u64)
+    for _ in 0u64..2000u64 { big_desc.push_str("0123456789") }
+    big_desc.push_str("id_tok_1999_xyz")
+    let big_out = redact_text(big_desc.to_str()?, many_secs.view_of())
+    assert !big_out.contains("id_tok_1999_xyz") && big_out.ends_with("<secret>")
+}
+
+test "refresh and logout redact the replaced access token in errors and returned scopes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+
+        // 1. Failing refresh echoing old access token in error_description redacts it.
+        with_scripted_server([
+            json_reply(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"rejected old-access-secret-999\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("old-access-secret-999"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                let r = try token(prov, "a")
+                assert r is .Err(.LoginNeeded { reason, .. }) && !reason.contains("old-access-secret-999")
+            }
+        }?
+
+        // 2. Successful refresh echoing old access token in `scope` redacts it before storing and showing.
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"new-access-1\",\"refresh_token\":\"rt-2\",\"scope\":\"read old-access-secret-999\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("b", Token { access: Secret.new("old-access-secret-999"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                let tok = token(prov, "b")?
+                assert !std.text.show(tok).contains("old-access-secret-999")
+                let listed = Store.list()?
+                assert listed.len() == 1u64 && !std.text.show(listed[0]).contains("old-access-secret-999")
+            }
+        }?
+
+        // 3. Logout revoking refresh token redacts stored access token if echoed by server.
+        with_scripted_server([
+            json_reply(400u16, "{\"error\":\"invalid_request\",\"error_description\":\"saw acc-secret-logout\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("c", Token { access: Secret.new("acc-secret-logout"), refresh: .Some(Secret.new("rt-logout")) })?
+                let r = try logout(prov, "c")
+                assert r is .Err(e) && !std.text.show(e).contains("acc-secret-logout")
+            }
+        }?
+    }
+}
+
+test "cross-process FileStore waiters consume committed short-lived and same-access refreshes once without accepting CAS-lost refused tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-xproc-commit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+
+        // 1. Proactive refresh returning expires_in=30: peer FileStore waiter reuses committed token with 1 total POST.
+        let sp1 = tmp.join("p1.json")?
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"short-xproc\",\"refresh_token\":\"rt-2\",\"expires_in\":30}" },
+            json_reply(200u16, "{\"access_token\":\"extra-bad\",\"refresh_token\":\"rt-3\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(sp1) } {
+                Store.save("a", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+            }
+            let b_entered = std.sync.Channel.new<()>(4u64)
+            defer std.sync.Channel.release(move b_entered)
+            let b_joined = std.sync.Channel.new<()>(4u64)
+            defer std.sync.Channel.release(move b_joined)
+            scope {
+                let proc_a = fork {
+                    provide { FileStore(sp1) } { try token(prov, "a") }
+                }
+                assert srv.wait_requests(1u64)
+                let proc_b = fork {
+                    provide { FileStore(sp1), SignalLockStore(move b_entered.sink(), move b_joined.sink()) } {
+                        try token(prov, "a")
+                    }
+                }
+                assert (try b_entered.recv()) is .Ok(_)
+                srv.release()
+                assert std.tasks.Task.join_ok(move proc_a) is .Ok(ta) && ta.access.reveal() == "short-xproc"
+                assert std.tasks.Task.join_ok(move proc_b) is .Ok(tb) && tb.access.reveal() == "short-xproc"
+            }
+            assert srv.request_count() == 1u64
+        }?
+
+        // 2. Non-rotating same-access `renew`: concurrent peer FileStore waiter reuses once, while a later sequential renew fires a fresh POST.
+        let sp2 = tmp.join("p2.json")?
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"same-xproc\",\"refresh_token\":\"rt-2\",\"expires_in\":3600}" },
+            json_reply(200u16, "{\"access_token\":\"second-seq\",\"refresh_token\":\"rt-3\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(sp2) } {
+                Store.save("a", Token { access: Secret.new("same-xproc"), refresh: .Some(Secret.new("rt-1")) })?
+            }
+            let b_entered = std.sync.Channel.new<()>(4u64)
+            defer std.sync.Channel.release(move b_entered)
+            let b_joined = std.sync.Channel.new<()>(4u64)
+            defer std.sync.Channel.release(move b_joined)
+            scope {
+                let proc_a = fork {
+                    provide { FileStore(sp2) } { try renew(prov, "a", Secret.new("same-xproc")) }
+                }
+                assert srv.wait_requests(1u64)
+                let proc_b = fork {
+                    provide { FileStore(sp2), SignalLockStore(move b_entered.sink(), move b_joined.sink()) } {
+                        try renew(prov, "a", Secret.new("same-xproc"))
+                    }
+                }
+                assert (try b_entered.recv()) is .Ok(_)
+                srv.release()
+                assert std.tasks.Task.join_ok(move proc_a) is .Ok(ta) && ta.access.reveal() == "same-xproc"
+                assert std.tasks.Task.join_ok(move proc_b) is .Ok(tb) && tb.access.reveal() == "same-xproc"
+            }
+            assert srv.request_count() == 1u64
+            // Sequential later renew MUST NOT accept the earlier committed refresh.
+            let seq_tok = provide { FileStore(sp2) } { renew(prov, "a", Secret.new("same-xproc"))? }
+            assert seq_tok.access.reveal() == "second-seq" && srv.request_count() == 2u64
+        }?
+
+        // 3. Cross-process CAS-lost sign-in: peer calling renew(refused="tok-v2") does NOT accept CAS-lost tok-v2.
+        let sp3 = tmp.join("p3.json")?
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"stale-v1\",\"refresh_token\":\"rt-stale\",\"expires_in\":3600}" },
+            json_reply(200u16, "{\"access_token\":\"fresh-v2\",\"refresh_token\":\"rt-3\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(sp3) } {
+                Store.save("a", Token { access: Secret.new("tok-v1"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+            }
+            let b_entered = std.sync.Channel.new<()>(4u64)
+            defer std.sync.Channel.release(move b_entered)
+            let b_joined = std.sync.Channel.new<()>(4u64)
+            defer std.sync.Channel.release(move b_joined)
+            scope {
+                let proc_a = fork {
+                    provide { FileStore(sp3) } { try token(prov, "a") }
+                }
+                assert srv.wait_requests(1u64)
+                let saved_v2 = provide { FileStore(sp3) } {
+                    (try Store.save("a", Token { access: Secret.new("tok-v2"), refresh: .Some(Secret.new("rt-2")), expires: .Some(future) })) is .Ok(_)
+                }
+                let proc_b = fork {
+                    provide { FileStore(sp3), SignalLockStore(move b_entered.sink(), move b_joined.sink()) } {
+                        try renew(prov, "a", Secret.new("tok-v2"))
+                    }
+                }
+                assert (try b_entered.recv()) is .Ok(_)
+                srv.release()
+                assert saved_v2
+                assert std.tasks.Task.join_ok(move proc_a) is .Ok(ta) && ta.access.reveal() == "tok-v2"
+                assert std.tasks.Task.join_ok(move proc_b) is .Ok(tb) && tb.access.reveal() == "fresh-v2"
+            }
+            assert srv.request_count() == 2u64
+        }?
+    }
+}
+
+test "CoordinatedStore executes mark_dead_if_unchanged atomically via update and strips Token.id" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+        let inner = std.sync.Shared.new_mutex(CustomStoreInner {})
+        defer std.sync.Shared.release_mutex(move inner)
+
+        with_scripted_server([
+            json_reply(400u16, "{\"error\":\"invalid_grant\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { InterleavingCustomStore(move inner.share()), CoordinatedStore() } {
+                let t1 = Token { access: Secret.new("t1"), refresh: .Some(Secret.new("rt-shared")), id: .Some(Secret.new("id-must-strip")), expires: .Some(expired) }
+                let t2 = Token { access: Secret.new("t2-new"), refresh: .Some(Secret.new("rt-shared")), expires: .Some(future) }
+                Store.save("a", t1)?
+                let _ = Store.update("a", { _ => .Save { token: t1.clone() } })?
+                assert !inner.with_mutex { mut st => st.saw_non_none_id }
+
+                let t1_stored = Token { id: .None, ..t1.clone() }
+                inner.with_mutex { mut st => st.inject_on_load = .Some(("a", t2.clone())) }
+                let m_res = Store.mark_dead_if_unchanged("a", t1_stored, Secret.new("rt-shared"), "invalid_grant")?
+                assert m_res is .Some(got) && got.access.reveal() == "t1"
+                let load_was_bypassed = inner.with_mutex { mut st => st.inject_on_load is .Some(_) }
+                assert load_was_bypassed
+                let _ = prov
+            }
+        }?
+    }
+}
+
+test "duplicate error/code keys, FileStore write validation, Origin/AuthorizedConfig Show, non-ASCII redirect path, and cancelled locked logout" {
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+
+    // 1. Duplicate JSON `error` and `code` keys never let a leading null/empty suppress a later error.
+    for bad_dup in [
+        "{\"error\":null,\"error\":\"invalid_grant\",\"access_token\":\"tok\"}",
+        "{\"error\":\"invalid_grant\",\"error\":null,\"access_token\":\"tok\"}",
+        "{\"code\":null,\"code\":\"invalid_grant\",\"access_token\":\"tok\"}",
+        "{\"code\":\"\",\"code\":\"invalid_grant\",\"access_token\":\"tok\"}",
+    ] {
+        assert (try parse_token_response(200u16, bad_dup, now, [])) is .Err(.OAuth { code: "invalid_grant", .. })
+    }
+
+    // 2. Origin.Show and AuthorizedConfig.Show strip ANSI and Bidi control characters.
+    let dirty_origin = Origin { scheme: "https\u{001b}[31m", host: "api.\u{202E}example.test", port: 443u16 }
+    let orig_shown = std.text.show(dirty_origin)
+    assert !orig_shown.contains("\u{001b}") && !orig_shown.contains("\u{202E}")
+    let dirty_cfg = AuthorizedConfig {
+        provider: Provider { token_url: "https://a.test/t", client_id: "cid\u{001b}[31m\u{202E}" },
+        account: "acct\u{001b}[32m\u{202E}",
+        origins: [dirty_origin],
+    }
+    let cfg_shown = std.text.show(dirty_cfg)
+    assert !cfg_shown.contains("\u{001b}") && !cfg_shown.contains("\u{202E}")
+
+    // 3. Non-ASCII / Bidi bytes in redirect.path fail fast with InvalidConfig.
+    let bad_path_prov = Provider {
+        authorize_url: "https://a.test/auth",
+        token_url: "https://a.test/token",
+        client_id: "c1",
+        redirect: Redirect { host: .Ip, ports: [], path: "/cb/\u{202E}spoof" },
+    }
+    assert (try normalize_redirect_path(bad_path_prov.redirect.path)) is .Err(.InvalidConfig { .. })
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-r3-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 4. FileStore.save and FileStore.update reject empty access_token and non-Bearer/empty kind without wedging the store.
+        let sp = tmp.join("valid.json")?
+        provide { FileStore(sp) } {
+            Store.save("good", Token { access: Secret.new("good-tok") })?
+            assert (try Store.save("bad1", Token { access: Secret.empty() })) is .Err(.Store { .. })
+            assert (try Store.save("bad2", Token { access: Secret.new("tok"), kind: "DPoP" })) is .Err(.Store { .. })
+            assert (try Store.save("bad3", Token { access: Secret.new("tok"), kind: "" })) is .Err(.Store { .. })
+            assert (try Store.update("bad4", { _ => .Save { token: Token { access: Secret.empty() } } })) is .Err(.Store { .. })
+            assert (try Store.update("bad5", { _ => .Save { token: Token { access: Secret.new("tok"), kind: "MAC" } } })) is .Err(.Store { .. })
+            // Store remains intact and readable.
+            let loaded = Store.load("good")?
+            assert loaded is .Some(t) && t.access.reveal() == "good-tok"
+        }
+
+        // 5. Cancelled revocation + held `<path>.lock` hits the 500 ms bounded shielded Store.remove path and returns promptly.
+        let lsp = tmp.join("locked-rev.json")?
+        with_scripted_server([.Hang]) { srv =>
+            provide { FileStore(lsp) } {
+                Store.save("x", Token { access: Secret.new("acc"), refresh: .Some(Secret.new("rt")) })?
+                let hold_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${lsp}.lock"), .ReadWriteCreateNoFollow, 0o600u32)?
+                defer unlock_and_close(move hold_fd)
+                std.sys.Fs.lock(hold_fd, .Exclusive)?
+                let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+                let t0 = std.sync.wait_clock_ns()
+                let timed_out = try {
+                    with_timeout(std.time.millis(50)) {
+                        let _ = try logout(prov, "x")
+                        false
+                    }
+                } catch {
+                    std.tasks.Timeout {} => true
+                }
+                srv.release()
+                let elapsed_ms = (std.sync.wait_clock_ns() - t0) / 1_000_000u64
+                assert timed_out && elapsed_ms < 1_500u64
+            }
+        }?
+    }
+}

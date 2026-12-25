@@ -308,7 +308,7 @@ priv fn refresh_token_request(
     refresh_token: Secret,
     timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS,
 ) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
-    match try refresh_token_request_classified(provider, refresh_token, timeout_ms) {
+    match try refresh_token_request_classified(provider, refresh_token, Secret.empty(), timeout_ms) {
         .Ok(tok) => tok
         .Err(ce) => fail ce.error
     }

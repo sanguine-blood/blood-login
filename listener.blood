@@ -22,7 +22,7 @@ priv fn normalize_redirect_path(path: str) -> str fails { Error } {
     }
     for i in 0u64..p.len() {
         let b = p.byte(i)
-        if b <= 0x20u8 || b == 0x7Fu8 || b == '?' || b == '#' {
+        if b <= 0x20u8 || b >= 0x7Fu8 || b == '?' || b == '#' {
             fail Error.InvalidConfig { detail: "redirect path contains invalid characters" }
         }
     }

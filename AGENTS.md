@@ -16,7 +16,8 @@ A change is finished when `scripts/gates.sh` passes. `blood check` does not lowe
 
 ## Layout
 
-- `types.blood` defines `Secret` (constant-time equality, `<secret>` in `Show`), `Provider`, `Redirect`, `Token`, `AccountInfo`, `StoreAction`, `Error`, and text sanitization and secret redaction (`sanitize_text`, `redact_text`).
+- `types.blood` defines `Secret` (constant-time equality, `<secret>` in `Show`), `Provider`, `Redirect`, `Token`, `AccountInfo`, `StoreAction`, and `Error`.
+- `redact.blood` implements text sanitization and linear-time non-reentrant secret redaction (`sanitize_text`, `redact_text`, `text_contains_secret`) across raw, arbitrary percent-encoded (`%HH`), and form-encoded (`+`) representations.
 - `protocol.blood` and `protocol_parse.blood` implement PKCE S256 (RFC 7636), state generation, URL validation (https or loopback only, no fragments), form encoding, client authentication in body or HTTP Basic, token/device/revocation POST requests (`Connection: close`, 1 MiB cap, redirects refused), and JSON response and error parsing.
 - `discover.blood` implements RFC 8414 authorization server metadata discovery with OpenID Connect Discovery fallback, validating `issuer` and endpoints and forwarding `authorization_response_iss_parameter_supported` to `Provider.require_iss`.
 - `listener.blood` and `listener_http.blood` implement the event-driven loopback HTTP callback listener (RFC 8252): bind `127.0.0.1` (and `::1` for `.Localhost`, with IPv4-only fallback when IPv6 loopback is absent), serve connections through a bounded pool of at most 64 reusable workers with 16-connection accept batches and a 10 s per-connection read limit, enforce strict HTTP/1.x parsing (16 KiB limit including `Content-Length`, no `Transfer-Encoding`), exact path/host/state/RFC 9207 `iss` checks, secret redaction on callback errors, and escaped self-contained HTML pages with security headers.

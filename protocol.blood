@@ -505,6 +505,7 @@ priv fn exchange_code(
 priv fn refresh_token_request_classified(
     provider: Provider,
     refresh_token: Secret,
+    replaced_access: Secret,
     timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS,
 ) -> Token needs { http.Client, std.sys.Clock } fails { ClassifiedError } {
     if (try validate_provider_urls(provider)) is .Err(error) {
@@ -512,12 +513,14 @@ priv fn refresh_token_request_classified(
     }
     let rt_str = refresh_token.reveal()
     defer std.text.zeroize(mut rt_str)
+    let acc_str = replaced_access.reveal()
+    defer std.text.zeroize(mut acc_str)
     let pairs: Vec<(str, str)> = [
         ("grant_type", "refresh_token"),
         ("refresh_token", rt_str.clone()),
     ]
     defer wipe_pairs(mut pairs)
-    let extras: Vec<str> = [rt_str.clone()]
+    let extras: Vec<str> = [rt_str.clone(), acc_str.clone()]
     defer wipe_str_vec(mut extras)
     post_token_pairs_classified(provider, mut pairs, timeout_ms, extras.view_of())?
 }

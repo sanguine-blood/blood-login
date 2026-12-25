@@ -1,11 +1,72 @@
 /// Proactive token loading, single-flight refresh, and refusal renewal.
 namespace login
 
+/// Cross-process committed refresh marker persisted in `<path>.refresh-<hash>.state` (contains only a monotonic generation and SHA-256 hashes, never secrets).
+priv struct RefreshCommit {
+    priv gen: u64 = 0u64
+    priv replaced_hash: str = ""
+    priv new_hash: str = ""
+}
+
+priv fn secret_sha256_hex(s: Secret) -> str {
+    let raw = s.reveal()
+    defer std.text.zeroize(mut raw)
+    std.enc.hex_str(std.crypto.sha256(raw))
+}
+
+priv fn token_commit_fingerprint(tok: Token) -> str {
+    let acc = tok.access.reveal()
+    defer std.text.zeroize(mut acc)
+    let rt = match tok.refresh {
+        .Some(r) => r.reveal()
+        .None => ""
+    }
+    defer std.text.zeroize(mut rt)
+    let exp = match tok.expires {
+        .Some(ts) => std.time.format_rfc3339(ts)
+        .None => ""
+    }
+    let payload = "${acc}\n${rt}\n${exp}"
+    defer std.text.zeroize(mut payload)
+    std.enc.hex_str(std.crypto.sha256(payload))
+}
+
+priv fn read_refresh_commit_file(path: str, account: str) -> RefreshCommit needs { std.sys.Fs } {
+    let .Ok(resolved) = (try resolve_store_path(path)) else { return RefreshCommit {} }
+    let state_path = "${resolved}.refresh-${account_lock_suffix(account)}.state"
+    let .Ok(st) = (try std.sys.Fs.lstat(state_path)) else { return RefreshCommit {} }
+    if st.kind != .File { return RefreshCommit {} }
+    let .Ok(raw_bytes) = (try std.sys.Fs.read_regular_bounded(state_path, 512u64)) else { return RefreshCommit {} }
+    let .Ok(raw) = (try raw_bytes.to_str()) else { return RefreshCommit {} }
+    let lines: Vec<str> = []
+    for part in raw.split("\n") { lines.push(part.clone()) }
+    if lines.len() < 3u64 { return RefreshCommit {} }
+    let gen_opt: Option<u64> = try std.num.parse_u64(lines[0])
+    let .Some(gen) = gen_opt else { return RefreshCommit {} }
+    RefreshCommit { gen, replaced_hash: lines[1].clone(), new_hash: lines[2].clone() }
+}
+
+priv fn write_refresh_commit_file(
+    path: str,
+    account: str,
+    commit: RefreshCommit,
+) needs { std.sys.Fs } {
+    let .Ok(resolved) = (try resolve_store_path(path)) else { return }
+    let state_path = "${resolved}.refresh-${account_lock_suffix(account)}.state"
+    if (try std.sys.Fs.lstat(state_path)) is .Ok(st) && st.kind != .File { return }
+    let next_gen = read_refresh_commit_file(path, account).gen + 1u64
+    let text = "${next_gen}\n${commit.replaced_hash}\n${commit.new_hash}\n"
+    let bytes = std.bytes.of_str(text)
+    if (try std.sys.Fs.write(state_path, bytes)) is .Ok(_) {
+        let _ = (try enforce_mode_0600(state_path, path)).ok()
+    }
+}
+
 /// Outcome delivered from a refresh flight leader to waiting followers.
-/// `refreshed_access` is `.Some(old_access)` only when the leader executed a fresh network refresh and committed it via CAS (not when returning a pre-existing or concurrently saved token).
+/// `refreshed_access_hash` is `.Some(sha256(old_access))` only when a fresh network refresh was committed via CAS (not when returning a pre-existing or concurrently saved token).
 priv struct FlightResult {
     priv outcome: Result<Token, Error>
-    priv refreshed_access: Option<Secret> = .None
+    priv refreshed_access_hash: Option<str> = .None
 }
 
 priv struct ActiveFlight {
@@ -211,7 +272,7 @@ priv fn execute_and_save_refresh(
     rt: Secret,
     timeout_ms: u64,
 ) -> FlightResult needs { Store, http.Client, std.sys.Clock, std.tasks.Tasks } {
-    let refreshed_res = try refresh_token_request_classified(provider, rt, timeout_ms)
+    let refreshed_res = try refresh_token_request_classified(provider, rt, replaced_tok.access, timeout_ms)
     let refreshed = match move refreshed_res {
         .Ok(tok) => move tok
         .Err(ce) => return handle_failed_refresh_atomic(provider, account, replaced_tok, rt, move ce)
@@ -240,9 +301,12 @@ priv fn execute_and_save_refresh(
         .Ok((.None, _)) => FlightResult { outcome: .Err(Error.LoginNeeded { account: account.clone(), reason: "signed out during refresh" }) }
         .Ok((.Some(final_tok), wrote_ours)) => {
             if wrote_ours {
+                let rep_hash = secret_sha256_hex(replaced_tok.access)
+                let new_hash = token_commit_fingerprint(final_tok)
+                Store.record_refresh_commit(account, rep_hash, new_hash)
                 FlightResult {
                     outcome: .Ok(Token { id: returned_id, ..final_tok }),
-                    refreshed_access: .Some(replaced_tok.access.clone()),
+                    refreshed_access_hash: .Some(rep_hash),
                 }
             } else {
                 FlightResult { outcome: .Ok(final_tok) }
@@ -258,11 +322,25 @@ priv fn load_account_or_fail(account: str) -> Token needs { Store } fails { Erro
     }
 }
 
+priv fn peer_commit_matches(commit: RefreshCommit, epoch_before: u64, cur: Token, goal: RefreshGoal) -> bool {
+    if commit.gen <= epoch_before || commit.new_hash.is_empty() {
+        return false
+    }
+    if commit.new_hash != token_commit_fingerprint(cur) {
+        return false
+    }
+    match goal {
+        .Proactive => true
+        .Refused { access } => commit.replaced_hash == secret_sha256_hex(access)
+    }
+}
+
 priv fn lead_refresh(
     provider: Provider,
     account: str,
     goal: RefreshGoal,
     timeout_ms: u64,
+    epoch_before: u64,
 ) -> FlightResult needs { Store, http.Client, std.sys.Clock, std.tasks.Tasks } {
     let lock_handle = match try Store.lock_refresh(account) {
         .Ok(h) => h
@@ -277,6 +355,13 @@ priv fn lead_refresh(
     }
     if token_will_do(cur, goal, std.sys.Clock.wall()) {
         return FlightResult { outcome: .Ok(cur) }
+    }
+    let commit = Store.read_refresh_commit(account)
+    if peer_commit_matches(commit, epoch_before, cur, goal) {
+        return FlightResult {
+            outcome: .Ok(cur),
+            refreshed_access_hash: .Some(commit.replaced_hash),
+        }
     }
     let .Some(rt) = cur.refresh else {
         return FlightResult {
@@ -325,8 +410,8 @@ priv fn follower_wait_result(
             }
             // Accept a freshly committed refresh once: for Proactive (even if server returned a short <=60s token) or for Refused when the leader genuinely refreshed that exact refused access token.
             match goal {
-                .Proactive => if received.refreshed_access is .Some(_) { return .Some(tok.clone()) }
-                .Refused { access } => if received.refreshed_access is .Some(ra) && ra == access { return .Some(tok.clone()) }
+                .Proactive => if received.refreshed_access_hash is .Some(_) { return .Some(tok.clone()) }
+                .Refused { access } => if received.refreshed_access_hash is .Some(h) && h == secret_sha256_hex(access) { return .Some(tok.clone()) }
             }
             .None
         }
@@ -343,6 +428,8 @@ priv fn get_or_refresh(
 ) -> Token needs { Store, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
     validate_provider_urls(provider)?
     loop {
+        // Record cross-process refresh epoch before loading so a concurrent peer commit is never missed.
+        let epoch_before = Store.refresh_epoch(account)
         // Fast path: a token that will do returns immediately without acquiring any lock or waiting.
         let cur = load_account_or_fail(account)?
         if token_will_do(cur, goal, std.sys.Clock.wall()) {
@@ -363,7 +450,7 @@ priv fn get_or_refresh(
         }
 
         // Leader: always notify all waiting followers before returning.
-        let flight_res = lead_refresh(provider, account, goal, timeout_ms)
+        let flight_res = lead_refresh(provider, account, goal, timeout_ms, epoch_before)
         Store.refresh_finish(flight_id, flight_res)
         if std.tasks.scope_cancelled() {
             fail Error.Cancelled

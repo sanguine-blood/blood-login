@@ -33,12 +33,19 @@ pub shareable service Store {
     priv fn mark_refresh_dead(_account: str, _rt: Secret, _reason: str) { () }
     /// Atomically checks whether `account` still holds `expected`; if unchanged, marks `rt` dead with `reason` (when non-empty) under the store lock and returns `.Some(expected)`. Otherwise returns the current record (or `.None` if removed) without marking dead.
     priv fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
-        let cur = Store.load(account)?
-        if cur is .Some(latest) && latest == expected && !reason.is_empty() {
-            Store.mark_refresh_dead(account, rt, reason)
-        }
-        cur
+        Store.update(account, { cur =>
+            if cur is .Some(latest) && latest == expected && !reason.is_empty() {
+                Store.mark_refresh_dead(account, rt, reason)
+            }
+            .Keep
+        })?
     }
+    /// Returns the monotonic cross-process refresh commit generation for `account` (0 when unsupported or no commit recorded yet).
+    priv fn refresh_epoch(_account: str) -> u64 { 0u64 }
+    /// Records a committed refresh for `account` while holding its cross-process refresh lock.
+    priv fn record_refresh_commit(_account: str, _replaced_hash: str, _new_hash: str) { () }
+    /// Reads the latest cross-process committed refresh marker for `account`.
+    priv fn read_refresh_commit(_account: str) -> RefreshCommit { RefreshCommit {} }
 }
 
 priv struct RefreshLockTable {
@@ -366,6 +373,16 @@ priv fn doc_find_index(doc: StoreDoc, account: str) -> Option<u64> {
     doc.accounts.find_index({ e => e.name == account })
 }
 
+priv fn validate_storable_token(token: Token, display_path: str) -> Token fails { Error } {
+    if token.access.is_empty() {
+        fail Error.Store { path: display_path.clone(), detail: "cannot store token with empty access_token" }
+    }
+    if !std.text.eq_ignore_ascii_case(token.kind, "bearer") {
+        fail Error.Store { path: display_path.clone(), detail: "unsupported token_type for token store" }
+    }
+    Token { id: .None, kind: "Bearer", ..token.clone() }
+}
+
 priv fn file_store_update(
     path: str,
     account: str,
@@ -385,7 +402,7 @@ priv fn file_store_update(
     match change(current.clone()) {
         .Keep => current
         .Save { token } => {
-            let stored = Token { id: .None, ..token }
+            let stored = validate_storable_token(token, path)?
             match idx_opt {
                 .Some(i) => { doc.accounts[i].token = stored.clone() }
                 .None => { doc.accounts.push(AccountEntry { name: account.clone(), token: stored.clone() }) }
@@ -427,7 +444,7 @@ priv fn file_store_check_writable(path: str) needs { std.sys.Fs, std.tasks.Tasks
 }
 
 /// File-backed `Store` storing accounts in one 0600 JSON file at `path`.
-/// Sibling files beside the resolved target are `<path>.lock`, `<path>.refresh-<hash>.lock`, `<path>.probe.lock`, and atomic write temp files `.<leaf>.blood-tmp-<pid>-<n>`.
+/// Sibling files beside the resolved target are `<path>.lock`, `<path>.refresh-<hash>.lock`, `<path>.refresh-<hash>.state`, `<path>.probe.lock`, and atomic write temp files `.<leaf>.blood-tmp-<pid>-<n>`.
 pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
     let refresh_locks: std.sync.Mutex<RefreshLockTable> = std.sync.Mutex.new(RefreshLockTable {})
     let refresh_hub: std.sync.Mutex<RefreshHub> = std.sync.Mutex.new(RefreshHub {})
@@ -533,4 +550,9 @@ pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
         }
         cur
     }
+    fn refresh_epoch(account: str) -> u64 { read_refresh_commit_file(path, account).gen }
+    fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) {
+        write_refresh_commit_file(path, account, RefreshCommit { replaced_hash: replaced_hash.clone(), new_hash: new_hash.clone() })
+    }
+    fn read_refresh_commit(account: str) -> RefreshCommit { read_refresh_commit_file(path, account) }
 }
