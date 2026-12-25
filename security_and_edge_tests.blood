@@ -1,0 +1,297 @@
+/// Tests for callback/response/Show/prompt secret redaction, unconditional logout, device error classification, strict parsing, and multi-process durability.
+namespace login
+
+test "callback errors and HTML pages redact authorization codes and provider secrets" {
+    let prov_sec = "client-secret/99+val"
+    let code_sec = "auth-code/77+val"
+    let expect = CallbackExpect {
+        host: .Ip,
+        port: 9999u16,
+        path: "/cb",
+        state: "S1",
+        issuer: "",
+        app_name: "App",
+        secrets: [prov_sec.clone()],
+    }
+
+    // 1. Callback echoing client_secret in error query param must redact both Error and HTML page.
+    let d1 = evaluate_callback_request(
+        "GET /cb?state=S1&error=client-secret%2F99%2Bval&error_description=leaked+client-secret%2f99%2bval HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        false,
+        expect,
+    )
+    assert !d1.response.contains(prov_sec)
+    assert d1.outcome is .Some(.Err(e1)) && !std.text.show(e1).contains(prov_sec)
+
+    // 2. Callback containing both code and error echoing that code must redact code from Error and HTML page.
+    let d2 = evaluate_callback_request(
+        "GET /cb?state=S1&code=auth-code%2F77%2Bval&error=auth-code%2F77%2Bval HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        false,
+        expect,
+    )
+    assert !d2.response.contains(code_sec)
+    assert d2.outcome is .Some(.Err(e2)) && !std.text.show(e2).contains(code_sec)
+
+    // 3. Callback with access_denied echoing code in error_description must redact code from Error.Denied.
+    let d3 = evaluate_callback_request(
+        "GET /cb?state=S1&code=auth-code%2F77%2Bval&error=access_denied&error_description=saw+auth-code%2F77%2Bval HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        false,
+        expect,
+    )
+    assert !d3.response.contains(code_sec)
+    assert d3.outcome is .Some(.Err(.Denied { description, .. })) && !description.contains(code_sec) && description.contains("<secret>")
+
+    // 4. Callback with Content-Length > 16 KiB or Transfer-Encoding is rejected without ending wait.
+    let d4 = evaluate_callback_request(
+        "GET /cb?state=S1&code=c1 HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nContent-Length: 20000\r\n\r\n",
+        false,
+        expect,
+    )
+    assert d4.outcome is .None && d4.response.starts_with("HTTP/1.1 413")
+    let d5 = evaluate_callback_request(
+        "GET /cb?state=S1&code=c1 HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nTransfer-Encoding: chunked\r\n\r\n",
+        false,
+        expect,
+    )
+    assert d5.outcome is .None && d5.response.starts_with("HTTP/1.1 400")
+}
+
+test "same-response secrets are redacted in token/device errors, Token.Show, AccountInfo.Show, and device prompts" {
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+
+    // 1. Token error body echoing its own access_token, refresh_token, or id_token must redact them.
+    let e_tok = try parse_token_response(
+        400u16,
+        "{\"access_token\":\"new-acc-sec\",\"refresh_token\":\"new-rt-sec\",\"id_token\":\"new-id-sec\",\"error\":\"invalid_request\",\"error_description\":\"bad new-acc-sec and new-rt-sec and new-id-sec\"}",
+        now,
+        [],
+    )
+    assert e_tok is .Err(e)
+        && !std.text.show(e).contains("new-acc-sec")
+        && !std.text.show(e).contains("new-rt-sec")
+        && !std.text.show(e).contains("new-id-sec")
+        && std.text.show(e).contains("<secret>")
+
+    // 2. Device auth error body echoing its own device_code must redact it.
+    let e_dev = try parse_device_auth_response(
+        400u16,
+        "{\"device_code\":\"new-dev-sec\",\"error\":\"invalid_request\",\"error_description\":\"failed for new-dev-sec\"}",
+        [],
+    )
+    assert e_dev is .Err(e) && !std.text.show(e).contains("new-dev-sec") && std.text.show(e).contains("<secret>")
+
+    // 3. Token echoing access_token inside scope must never leak it in Token.Show or AccountInfo.Show.
+    let tok = parse_token_response(200u16, "{\"access_token\":\"tok-scope-sec\",\"scope\":\"read tok-scope-sec\"}", now, [])?
+    assert !std.text.show(tok).contains("tok-scope-sec")
+    let manual = Token { access: Secret.new("manual-acc-sec"), refresh: .Some(Secret.new("manual-rt-sec")), scopes: ["ok", "manual-acc-sec", "manual-rt-sec"] }
+    assert !std.text.show(manual).contains("manual-acc-sec") && !std.text.show(manual).contains("manual-rt-sec")
+    provide { MemoryStore() } {
+        Store.save("acct", manual)?
+        let listed = Store.list()?
+        assert listed.len() == 1u64
+        assert !std.text.show(listed[0]).contains("manual-acc-sec") && !std.text.show(listed[0]).contains("manual-rt-sec")
+    }
+
+    // 4. Device response placing device_code in user_code or verification_uri_complete is rejected.
+    let leak_uc = try parse_device_auth_response(
+        200u16,
+        "{\"device_code\":\"dev-prompt-sec\",\"user_code\":\"dev-prompt-sec\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":300}",
+        [],
+    )
+    assert leak_uc is .Err(.Protocol { .. })
+    let leak_uri = try parse_device_auth_response(
+        200u16,
+        "{\"device_code\":\"dev-prompt-sec\",\"user_code\":\"ABCD\",\"verification_uri\":\"https://a.test/dev\",\"verification_uri_complete\":\"https://a.test/dev?device_code=dev-prompt-sec\",\"expires_in\":300}",
+        [],
+    )
+    assert leak_uri is .Err(.Protocol { .. })
+}
+
+test "device polling fails immediately on redirect, oversized response, and permanent HTTP status instead of backing off" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        // 302 redirect on device poll must fail immediately (request_count == 2), not back off and succeed on reply 3.
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"dc1\",\"user_code\":\"U1\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":300,\"interval\":5}"),
+            redirect_reply("http://127.0.0.1:1/elsewhere"),
+            json_reply(200u16, "{\"access_token\":\"should-never-reach\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let res = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                try device(prov)
+            }
+            assert res is .Err(.Http { detail }) && detail.contains("redirect")
+            assert srv.request_count() == 2u64
+        }?
+
+        // Permanent HTTP 500 non-OAuth error on device poll fails immediately rather than looping until expiry.
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"dc2\",\"user_code\":\"U2\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":300,\"interval\":5}"),
+            .Response { status: 500u16, headers: [], body: "internal error" },
+            json_reply(200u16, "{\"access_token\":\"should-never-reach\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let res = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                try device(prov)
+            }
+            assert res is .Err(.Http { .. })
+            assert srv.request_count() == 2u64
+        }?
+
+        // True exponential backoff doubling (interval=5, max_backoff=60): 5 (init) + 5 (drop 1) + 10 (drop 2) + 20 (drop 3) = 40s!
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"dc3\",\"user_code\":\"U3\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":300,\"interval\":5}"),
+            .Drop,
+            .Drop,
+            .Drop,
+            json_reply(200u16, "{\"access_token\":\"after-doubling\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let tok = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                let t = device(prov, DeviceOptions { max_backoff_secs: 60u64 })?
+                assert std.sys.Clock.TestControl.reading() == 40_000_000_000u64
+                t
+            }
+            assert tok.access.reveal() == "after-doubling"
+        }?
+    }
+}
+
+test "strict parsing rejects wrong-typed refresh_token, conflicting HTTP 200 code, stored non-Bearer token_type, malformed RFC 9207 bool, and duplicate scope" {
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+
+    // Wrong-typed refresh_token in token response fails Error.Protocol (does not silently keep old refresh token).
+    assert (try parse_token_response(200u16, "{\"access_token\":\"a\",\"refresh_token\":123}", now, [])) is .Err(.Protocol { .. })
+
+    // HTTP 200 response with both access_token and top-level error code fails Error.OAuth.
+    assert (try parse_token_response(200u16, "{\"access_token\":\"a\",\"code\":\"invalid_grant\"}", now, [])) is .Err(.OAuth { code: "invalid_grant", .. })
+
+    // Malformed RFC 9207 authorization_response_iss_parameter_supported ("true" string instead of bool) fails Error.Protocol.
+    assert (try parse_discovery_doc("https://a.test", "{\"issuer\":\"https://a.test\",\"authorization_endpoint\":\"https://a.test/a\",\"token_endpoint\":\"https://a.test/t\",\"authorization_response_iss_parameter_supported\":\"true\"}")) is .Err(.Protocol { .. })
+
+    // scope in authorize_params is reserved (must use Provider.scopes).
+    let dup_scope_prov = Provider {
+        authorize_url: "https://a.test/auth",
+        token_url: "https://a.test/token",
+        client_id: "c1",
+        scopes: ["openid"],
+        authorize_params: [("scope", "admin")],
+    }
+    let pkce = Pkce { verifier: Secret.new("v"), challenge: "ch" }
+    assert (try authorize_url(dup_scope_prov, "http://127.0.0.1:9/cb", pkce, "st")) is .Err(.InvalidConfig { .. })
+
+    // Stored non-Bearer token_type (e.g. DPoP) is refused by FileStore and by Authorized.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-dpop-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+        std.sys.write_text(sp, "{\"login\":1,\"accounts\":{\"a\":{\"access_token\":\"dpop-tok\",\"token_type\":\"DPoP\"}}}")?
+        provide { FileStore(sp) } {
+            assert (try Store.load("a")) is .Err(.Store { .. })
+        }
+
+        with_scripted_server([json_reply(200u16, "{}")]) { api_srv =>
+            let prov = Provider { token_url: api_srv.url("/token"), client_id: "c1" }
+            let orig = Origin.parse(api_srv.url(""))?
+            provide { MemoryStore() } {
+                Store.save("dpop", Token { access: Secret.new("dpop-tok"), kind: "DPoP" })?
+                provide { Authorized(AuthorizedConfig { provider: prov, account: "dpop", origins: [orig] }) } {
+                    assert (try http.Client.get(api_srv.url("/x"))) is .Err(.Request { .. })
+                }
+            }
+            assert api_srv.request_count() == 0u64
+        }?
+    }
+}
+
+test "cancelled logout still removes the local record unconditionally on both FileStore and MemoryStore" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-canclogout-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+
+        with_scripted_server([.Hang, .Hang]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+
+            // 1. MemoryStore: cancelled logout returns Error.Cancelled AND removes record.
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("acc"), refresh: .Some(Secret.new("rt")) })?
+                let box = std.sync.Mutex.new<Option<Result<(), Error>>>(.None)
+                defer { let _ = std.sync.Mutex.into_inner(move box) }
+                let did_to = try {
+                    with_timeout(std.time.millis(60)) {
+                        let r = try logout(prov, "a")
+                        record_unit_res(box, move r)
+                        false
+                    }
+                } catch {
+                    std.tasks.Timeout {} => true
+                }
+                assert did_to && box.with { mut o => o is .Some(.Err(.Cancelled)) }
+                assert Store.load("a")? is .None
+            }
+
+            // 2. FileStore: cancelled logout returns Error.Cancelled AND removes record from disk.
+            provide { FileStore(sp) } {
+                Store.save("b", Token { access: Secret.new("acc2"), refresh: .Some(Secret.new("rt2")) })?
+                let box2 = std.sync.Mutex.new<Option<Result<(), Error>>>(.None)
+                defer { let _ = std.sync.Mutex.into_inner(move box2) }
+                let did_to2 = try {
+                    with_timeout(std.time.millis(60)) {
+                        let r = try logout(prov, "b")
+                        record_unit_res(box2, move r)
+                        false
+                    }
+                } catch {
+                    std.tasks.Timeout {} => true
+                }
+                srv.release()
+                assert did_to2 && box2.with { mut o => o is .Some(.Err(.Cancelled)) }
+                assert Store.load("b")? is .None
+            }
+        }?
+    }
+}
+
+test "SIGKILL of a refreshing process between token response and store commit leaves prior record whole and lock released" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-sigkill-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+        let lock_path = "${sp}.refresh-${account_lock_suffix("acct")}.lock"
+        let partial_tmp = tmp.join(".auth.json.blood-tmp-killed-1")?
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"lost-on-kill\",\"refresh_token\":\"rt-lost\",\"expires_in\":3600}"),
+            json_reply(200u16, "{\"access_token\":\"recovered-after-kill\",\"refresh_token\":\"rt-rec\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(sp) } {
+                Store.save("acct", Token { access: Secret.new("prior-whole"), refresh: .Some(Secret.new("rt-prior")), expires: .Some(expired) })?
+                // Spawn a real OS child that locks the account refresh lock, receives the HTTP 200 token response, writes a truncated sibling temp file, then immediately SIGKILLs itself before commit.
+                let py = "import fcntl, os, signal, sys, urllib.request\nlock_p, tok_url, tmp_p = sys.argv[1], sys.argv[2], sys.argv[3]\nfd = os.open(lock_p, os.O_RDWR | os.O_CREAT, 0o600)\nfcntl.flock(fd, fcntl.LOCK_EX)\nopener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\nreq = urllib.request.Request(tok_url, data=b'grant_type=refresh_token&refresh_token=rt-prior', method='POST')\nwith opener.open(req, timeout=5) as r:\n    _ = r.read()\nwith open(tmp_p, 'w') as tf:\n    tf.write('{\"login\":1,\"accounts\":{\"acct\":{\"access_token\":\"tru')\n    tf.flush()\nos.kill(os.getpid(), signal.SIGKILL)\n"
+                let cmd = std.sys.command("python3")
+                cmd.args = ["-c", py, lock_path.clone(), srv.url("/token"), partial_tmp.clone()]
+                let out = std.sys.Process.run_status(cmd)?
+                assert out.status is .Signal { .. }
+                assert srv.request_count() == 1u64
+
+                // Prior on-disk record must remain completely intact, and the OS-released refresh lock allows recovery immediately.
+                let kept = Store.load("acct")?
+                assert kept is .Some(k) && k.access.reveal() == "prior-whole" && k.refresh == .Some(Secret.new("rt-prior"))
+                let fresh = token(prov, "acct")?
+                assert fresh.access.reveal() == "recovered-after-kill"
+                assert srv.request_count() == 2u64
+            }
+        }?
+    }
+}

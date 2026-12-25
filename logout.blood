@@ -7,7 +7,7 @@ pub fn logout(
     provider: Provider,
     account: str,
     timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS,
-) needs { Store, http.Client } fails { Error } {
+) needs { Store, http.Client, std.tasks.Tasks } fails { Error } {
     let .Some(tok) = Store.load(account)? else {
         return
     }
@@ -39,12 +39,19 @@ pub fn logout(
         .None
     }
 
+    // Always remove the local record even if revocation failed or the caller's scope was cancelled.
+    let remove_res: Result<bool, Error> = .Ok(false)
+    {
+        defer {
+            scope {
+                remove_res = try Store.remove(account)
+            }
+        }
+    }
+    let _ = remove_res?
     if revoke_err is .Some(.Cancelled) || std.tasks.scope_cancelled() {
         fail Error.Cancelled
     }
-
-    // Always remove the local record even if revocation failed (unless the call itself was cancelled).
-    let _ = Store.remove(account)?
     if revoke_err is .Some(err) {
         fail Error.RevokeFailed { detail: std.text.show(err) }
     }

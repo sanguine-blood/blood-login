@@ -58,6 +58,10 @@ priv fn parse_device_timings(ks: [str], vs: [std.json.Value]) -> (u64, u64) fail
     (expires_in_secs, interval_secs)
 }
 
+priv fn text_leaks_secret(text: str, secrets: [str]) -> bool {
+    redact_text(text, secrets) != sanitize_text(text)
+}
+
 priv fn parse_device_auth_response(status: u16, body: str, secrets: [str]) -> DeviceAuthResponse fails { Error } {
     if status >= 300u16 && status < 400u16 {
         fail Error.Http { detail: "device endpoint redirect refused (HTTP $status)" }
@@ -68,8 +72,10 @@ priv fn parse_device_auth_response(status: u16, body: str, secrets: [str]) -> De
     }
     let ks = keys.view_of()
     let vs = values.view_of()
+    let all_secrets = collect_response_secrets(ks, vs, ["device_code"], secrets)
+    defer wipe_str_vec(mut all_secrets)
     let has_dc = json_obj_str(ks, vs, "device_code") is .Some(dc) && !dc.is_empty()
-    if parse_oauth_error_from_obj(status, ks, vs, has_dc, secrets) is .Some(err) {
+    if parse_oauth_error_from_obj(status, ks, vs, !has_dc, all_secrets.view_of()) is .Some(err) {
         fail err
     }
     if status < 200u16 || status >= 300u16 {
@@ -84,6 +90,13 @@ priv fn parse_device_auth_response(status: u16, body: str, secrets: [str]) -> De
         _ => fail Error.Protocol { detail: "device authorization response missing user_code" }
     }
     let (verification_uri, verification_uri_complete) = parse_device_verification_uris(ks, vs)?
+    let complete_leaks = verification_uri_complete is .Some(u) && text_leaks_secret(u, all_secrets.view_of())
+    if text_leaks_secret(user_code, all_secrets.view_of())
+        || text_leaks_secret(verification_uri, all_secrets.view_of())
+        || complete_leaks
+    {
+        fail Error.Protocol { detail: "device authorization response contains secret in prompt field" }
+    }
     let (expires_in_secs, interval_secs) = parse_device_timings(ks, vs)?
     DeviceAuthResponse {
         device_code: Secret.new(device_code_str),
@@ -157,14 +170,13 @@ priv fn device_poll_once(
     for tp in provider.token_params {
         poll_pairs.push((tp.0.clone(), tp.1.clone()))
     }
-    match try post_form(provider.token_url, provider, poll_pairs.view_of(), timeout_ms, "token endpoint", poll_secrets.view_of()) {
+    match try post_form_raw(provider.token_url, provider, poll_pairs.view_of(), timeout_ms, "token endpoint", poll_secrets.view_of()) {
         .Ok((status, body)) => match try parse_token_response(status, body, std.sys.Clock.wall(), poll_secrets.view_of()) {
             .Ok(token) => .Done { token }
             .Err(err) => classify_device_poll_error(status, move err)?
         }
-        .Err(.Cancelled) => fail Error.Cancelled
-        .Err(.Http { .. }) | .Err(.TimedOut { .. }) => .Backoff
-        .Err(other) => fail other
+        .Err(pe) if pe.transient => .Backoff
+        .Err(pe) => fail pe.err
     }
 }
 

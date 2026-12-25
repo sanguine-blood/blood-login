@@ -9,7 +9,7 @@ Tested with Blood 0.0.22.
 ### Added
 
 - `Secret`, `Provider`, `Redirect`, `Token`, `AccountInfo`, `StoreAction`, and `Error` with constant-time secret comparison and `<secret>` redaction in `Show`.
-- RFC 7636 PKCE S256 authorization code flow (`login.browser`) and step-by-step `login.Attempt` (`start`, `url`, `wait`, `redeem`, `close`) over an event-driven loopback listener (RFC 8252) with RFC 9207 `iss` verification, `Prompt`, and `Browser` (`Browser.System`, `Browser.Never`).
+- RFC 7636 PKCE S256 authorization code flow (`login.browser`) and step-by-step `login.Attempt` (`start`, `url`, `redirect_uri`, `port`, `wait`, `redeem`, `close`) over an event-driven loopback listener (RFC 8252) with RFC 9207 `iss` verification, `Prompt`, and `Browser` (`Browser.System`, `Browser.Never`).
 - RFC 8628 device authorization flow (`login.device`), including Google's `verification_url` field and HTTP 428 pending responses.
 - RFC 8414 and OpenID Connect metadata discovery (`login.discover`).
 - Shareable `Store` service, `FileStore(path)` with `0600` atomic durable writes, `0700` directory creation, symlink preservation, unknown-member preservation, and cancellable file locking, plus `MemoryStore()` and `CoordinatedStore()` for custom stores.

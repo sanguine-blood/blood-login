@@ -124,8 +124,11 @@ priv fn should_authorize(req: http.ClientRequest, origins: [Origin], provider: P
     origin_matches_url(origins, req.url)
 }
 
-priv fn clone_request_with_bearer(req: http.ClientRequest, access: Secret) -> http.ClientRequest fails { http.ClientError } {
-    let tok_str = access.reveal()
+priv fn clone_request_with_bearer(req: http.ClientRequest, tok: Token) -> http.ClientRequest fails { http.ClientError } {
+    if !tok.kind.is_empty() && !std.text.eq_ignore_ascii_case(tok.kind, "bearer") {
+        fail authz_error_to_client(req, Error.Protocol { detail: "unsupported token_type for Bearer authorization" })
+    }
+    let tok_str = tok.access.reveal()
     defer std.text.zeroize(mut tok_str)
     let cloned = req.clone()
     match try cloned.with_bearer(tok_str) {
@@ -149,8 +152,8 @@ priv fn authz_open(
         .Ok(t) => move t
         .Err(e) => fail authz_error_to_client(req, e)
     }
-    let used_access = tok.access
-    let req1 = clone_request_with_bearer(req, used_access)?
+    let used_access = tok.access.clone()
+    let req1 = clone_request_with_bearer(req, tok)?
     defer http.internal.zeroize_client_request(mut req1)
     let opened1 = http.Client.open(req1)?
     if opened1.status != 401u16 {
@@ -163,7 +166,7 @@ priv fn authz_open(
         .Ok(t) => move t
         .Err(e) => fail authz_error_to_client(req, e)
     }
-    let req2 = clone_request_with_bearer(req, fresh.access)?
+    let req2 = clone_request_with_bearer(req, fresh)?
     defer http.internal.zeroize_client_request(mut req2)
     http.Client.open(req2)?
 }
@@ -200,7 +203,7 @@ priv fn prepare_batch_request(
         return .Ok(req.clone())
     }
     match tok_res {
-        .Ok(tok) => try clone_request_with_bearer(req, tok.access)
+        .Ok(tok) => try clone_request_with_bearer(req, tok)
         .Err(e) => .Err(authz_error_to_client(req, e))
     }
 }

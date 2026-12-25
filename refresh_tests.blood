@@ -419,6 +419,13 @@ test "token and renew run inside fork and inside a PoolTasks closure" {
                 std.tasks.Task.join_ok(move f)
             }
             assert r2 is .Ok(t) && t.access.reveal() == "bg-tok"
+
+            let renew_results = std.tasks.par_map(names.view_of(), { name =>
+                try renew(prov, name, Secret.new("other-old"))
+            })
+            assert renew_results.len() == 2u64
+            assert renew_results[0] is .Ok(t) && t.access.reveal() == "bg-tok"
+            assert renew_results[1] is .Ok(t) && t.access.reveal() == "bg-tok"
         }
     }
 }

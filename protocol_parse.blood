@@ -139,7 +139,7 @@ priv fn parse_oauth_error_from_obj(
     status: u16,
     keys: [str],
     values: [std.json.Value],
-    has_success_payload: bool,
+    allow_top_code_on_2xx: bool,
     secrets: [str],
 ) -> Option<Error> {
     let top_desc = json_obj_str(keys, values, "error_description")
@@ -149,7 +149,7 @@ priv fn parse_oauth_error_from_obj(
     if json_obj_get(keys, values, "error") is .Some(err_val) && !(err_val is .Null) {
         return .Some(parse_error_member(status, err_val, keys, values, top_desc, secrets))
     }
-    let allow_top_code = status < 200u16 || status >= 300u16 || !has_success_payload
+    let allow_top_code = status < 200u16 || status >= 300u16 || allow_top_code_on_2xx
     if allow_top_code && json_obj_str(keys, values, "code") is .Some(raw_code) && !raw_code.is_empty() {
         return .Some(make_oauth_error(status, raw_code, top_desc, secrets))
     }
@@ -173,13 +173,17 @@ priv fn parse_bearer_token_type(ks: [str], vs: [std.json.Value]) -> str fails { 
     }
 }
 
-priv fn parse_token_scopes(ks: [str], vs: [std.json.Value]) -> Vec<str> {
+priv fn parse_token_scopes(ks: [str], vs: [std.json.Value], secrets: [str]) -> Vec<str> fails { Error } {
     let scopes: Vec<str> = []
-    if json_obj_str(ks, vs, "scope") is .Some(sc) {
-        for part in sc.split(" ") {
-            let clean = sanitize_text(part)
-            if !clean.is_empty() { scopes.push(clean) }
+    match json_obj_get(ks, vs, "scope") {
+        .None | .Some(.Null) => ()
+        .Some(.Str { value }) => {
+            for part in value.split(" ") {
+                let clean = redact_text(part, secrets)
+                if !clean.is_empty() { scopes.push(clean) }
+            }
         }
+        _ => fail Error.Protocol { detail: "token response scope must be a string" }
     }
     scopes
 }
@@ -190,11 +194,25 @@ priv fn parse_token_expiry(ks: [str], vs: [std.json.Value], now: std.time.Timest
     compute_expiry(now, secs)
 }
 
-priv fn optional_secret_field(ks: [str], vs: [std.json.Value], name: str) -> Option<Secret> {
-    match json_obj_str(ks, vs, name) {
-        .Some(v) if !v.is_empty() => .Some(Secret.new(v))
-        _ => .None
+priv fn optional_secret_field_strict(ks: [str], vs: [std.json.Value], name: str) -> Option<Secret> fails { Error } {
+    match json_obj_get(ks, vs, name) {
+        .None | .Some(.Null) => .None
+        .Some(.Str { value }) => if value.is_empty() { .None } else { .Some(Secret.new(value)) }
+        _ => fail Error.Protocol { detail: "token response $name must be a string" }
     }
+}
+
+priv fn collect_response_secrets(ks: [str], vs: [std.json.Value], fields: [str], base: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in base {
+        if !s.is_empty() { out.push(s.clone()) }
+    }
+    for f in fields {
+        if json_obj_str(ks, vs, f) is .Some(v) && !v.is_empty() {
+            out.push(v)
+        }
+    }
+    out
 }
 
 priv fn parse_token_response(
@@ -212,8 +230,9 @@ priv fn parse_token_response(
     }
     let ks = keys.view_of()
     let vs = values.view_of()
-    let has_access = json_obj_str(ks, vs, "access_token") is .Some(a) && !a.is_empty()
-    if parse_oauth_error_from_obj(status, ks, vs, has_access, secrets) is .Some(err) {
+    let all_secrets = collect_response_secrets(ks, vs, ["access_token", "refresh_token", "id_token"], secrets)
+    defer wipe_str_vec(mut all_secrets)
+    if parse_oauth_error_from_obj(status, ks, vs, true, all_secrets.view_of()) is .Some(err) {
         fail err
     }
     if status < 200u16 || status >= 300u16 {
@@ -228,10 +247,10 @@ priv fn parse_token_response(
     }
     Token {
         access: Secret.new(access_str),
-        refresh: optional_secret_field(ks, vs, "refresh_token"),
-        id: optional_secret_field(ks, vs, "id_token"),
+        refresh: optional_secret_field_strict(ks, vs, "refresh_token")?,
+        id: optional_secret_field_strict(ks, vs, "id_token")?,
         kind: parse_bearer_token_type(ks, vs)?,
-        scopes: parse_token_scopes(ks, vs),
+        scopes: parse_token_scopes(ks, vs, all_secrets.view_of())?,
         expires: parse_token_expiry(ks, vs, now),
     }
 }

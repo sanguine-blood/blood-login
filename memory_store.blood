@@ -106,7 +106,7 @@ pub layer MemoryStore(): Store {
                 out.push(AccountInfo {
                     name: e.0.clone(),
                     expires: e.1.expires,
-                    scopes: e.1.scopes.clone(),
+                    scopes: redact_token_scopes(e.1),
                     has_refresh: e.1.refresh is .Some(_),
                 })
             }

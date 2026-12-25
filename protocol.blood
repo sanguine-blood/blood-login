@@ -164,6 +164,7 @@ priv fn is_reserved_authorize_param(name: str) -> bool {
     name == "response_type"
         || name == "client_id"
         || name == "redirect_uri"
+        || name == "scope"
         || name == "code_challenge"
         || name == "code_challenge_method"
         || name == "state"
@@ -303,18 +304,40 @@ priv fn map_client_error(err: http.ClientError, context: str, secrets: [str]) ->
     }
 }
 
-/// Sends a form-encoded POST to `url` with `Connection: close`, `Accept: application/json`, 1 MiB cap, and no redirects.
-priv fn post_form(
+priv fn is_transient_client_error(err: http.ClientError) -> bool {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. }
+            | .Connect { .. }
+            | .Dns { .. }
+            | .Tls { .. }
+            | .Transport { .. }
+            | .BodyRead { .. } => true
+            _ => false
+        }
+        .Response { .. } => false
+    }
+}
+
+priv struct PostFormError {
+    priv err: Error
+    priv transient: bool
+}
+
+/// Sends a form-encoded POST and distinguishes transient transport failures from permanent HTTP errors.
+priv fn post_form_raw(
     url: str,
     provider: Provider,
     pairs: [(str, str)],
     timeout_ms: u64,
     context: str,
     secrets: [str],
-) -> (u16, str) needs { http.Client } fails { Error } {
-    let _ = validate_url(url, context)?
+) -> (u16, str) needs { http.Client } fails { PostFormError } {
+    if (try validate_url(url, context)) is .Err(err) {
+        fail PostFormError { err, transient: false }
+    }
     if provider.client_id.is_empty() {
-        fail Error.InvalidConfig { detail: "client_id must not be empty" }
+        fail PostFormError { err: Error.InvalidConfig { detail: "client_id must not be empty" }, transient: false }
     }
     let form_pairs: Vec<(str, str)> = []
     defer wipe_pairs(mut form_pairs)
@@ -364,7 +387,7 @@ priv fn post_form(
         }
     } {
         .Ok(r) => move r
-        .Err(_) => fail Error.InvalidConfig { detail: "failed to construct $context request headers" }
+        .Err(_) => fail PostFormError { err: Error.InvalidConfig { detail: "failed to construct $context request headers" }, transient: false }
     }
     if move basic_header is .Some(auth) {
         std.text.zeroize(mut auth)
@@ -372,13 +395,31 @@ priv fn post_form(
     defer http.internal.zeroize_client_request(mut req)
     let resp = match try http.Client.execute(req) {
         .Ok(r) => move r
-        .Err(e) => fail map_client_error(e, context, secrets)
+        .Err(e) => {
+            let transient = is_transient_client_error(e)
+            fail PostFormError { err: map_client_error(e, context, secrets), transient }
+        }
     }
     if resp.status >= 300u16 && resp.status < 400u16 {
-        fail Error.Http { detail: "$context redirect refused (HTTP ${resp.status})" }
+        fail PostFormError { err: Error.Http { detail: "$context redirect refused (HTTP ${resp.status})" }, transient: false }
     }
     let text = std.text.from_utf8_lossy(resp.body.view_of())
     (resp.status, text)
+}
+
+/// Sends a form-encoded POST to `url` with `Connection: close`, `Accept: application/json`, 1 MiB cap, and no redirects.
+priv fn post_form(
+    url: str,
+    provider: Provider,
+    pairs: [(str, str)],
+    timeout_ms: u64,
+    context: str,
+    secrets: [str],
+) -> (u16, str) needs { http.Client } fails { Error } {
+    match try post_form_raw(url, provider, pairs, timeout_ms, context, secrets) {
+        .Ok(res) => res
+        .Err(pe) => fail pe.err
+    }
 }
 
 priv fn collect_provider_secrets(provider: Provider, extra: [str]) -> Vec<str> {

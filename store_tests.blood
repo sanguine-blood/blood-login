@@ -196,7 +196,7 @@ test "FileStore serializes concurrent writers across tasks and processes" {
                 assert Store.load("task-$i")? is .Some(t) && t.access.reveal() == "val-$i"
             }
 
-            // Cross-process lock test: a second OS process acquires an exclusive flock on `<path>.lock`, signals readiness over a loopback TCP connection (no sleep), waits for our release byte, and unlocks. Meanwhile we verify cancellation while waiting and completion after unlock.
+            // Cross-process lock and concurrent-writer test: a second OS process acquires `<path>.lock`, signals readiness over a loopback socket, receives our go byte, reads and updates `auth.json` atomically to add `"proc-writer-acct"`, and unlocks while Blood concurrently saves `"after-proc"`. Both updates must survive cleanly.
             let lock_path = "${path}.lock"
             let sig_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
             let sig_port = match try std.sys.Net.local_port(sig_listener) {
@@ -208,11 +208,11 @@ test "FileStore serializes concurrent writers across tasks and processes" {
             }
             defer srv_fd_close(move sig_listener)
             let _ = try std.sys.Net.set_nonblocking(sig_listener, true)
-            let py = "import fcntl, os, socket, sys\nfd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\nfcntl.flock(fd, fcntl.LOCK_EX)\ns = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\ns.recv(1)\ns.close()\nfcntl.flock(fd, fcntl.LOCK_UN)\nos.close(fd)\n"
+            let py = "import fcntl, json, os, socket, sys\nstore_p, lock_p, port = sys.argv[1], sys.argv[2], int(sys.argv[3])\nfd = os.open(lock_p, os.O_RDWR | os.O_CREAT, 0o600)\nfcntl.flock(fd, fcntl.LOCK_EX)\ns = socket.create_connection(('127.0.0.1', port))\ns.recv(1)\ns.close()\nwith open(store_p, 'r') as f: doc = json.load(f)\ndoc['accounts']['proc-writer-acct'] = {'access_token': 'from-other-proc', 'token_type': 'Bearer'}\ntmp_p = store_p + '.pytmp'\ntfd = os.open(tmp_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\nos.write(tfd, (json.dumps(doc) + '\\n').encode())\nos.fsync(tfd)\nos.close(tfd)\nos.replace(tmp_p, store_p)\nfcntl.flock(fd, fcntl.LOCK_UN)\nos.close(fd)\n"
             scope {
                 let holder = fork {
                     let cmd = std.sys.command("python3")
-                    cmd.args = ["-c", py.clone(), lock_path.clone(), std.text.show(sig_port)]
+                    cmd.args = ["-c", py.clone(), path.clone(), lock_path.clone(), std.text.show(sig_port)]
                     let _ = try std.sys.Process.run_status(cmd)
                 }
                 // Wait on the socket event for the child process to hold the lock.
@@ -235,7 +235,7 @@ test "FileStore serializes concurrent writers across tasks and processes" {
                         }
                         assert did_timeout && inner_cancel.with { mut o => o is .Some(.Err(.Cancelled)) }
 
-                        // Start a real save that waits for the other process to unlock.
+                        // Start a real save that waits for the other process to finish its atomic write and unlock.
                         let writer = fork {
                             try Store.save("after-proc", Token { access: Secret.new("proc-ok") })
                         }
@@ -249,6 +249,8 @@ test "FileStore serializes concurrent writers across tasks and processes" {
                 assert conn_ok
             }
             assert Store.load("after-proc")? is .Some(t) && t.access.reveal() == "proc-ok"
+            assert Store.load("proc-writer-acct")? is .Some(t2) && t2.access.reveal() == "from-other-proc"
+            assert (std.sys.Fs.lstat(path)?.mode & 0o777u16) == 0o600u16
         }
     }
 }

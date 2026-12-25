@@ -1,0 +1,318 @@
+/// HTTP/1.x callback request parsing, query validation, and HTML rendering for the loopback listener.
+namespace login
+
+priv fn html_escape(text: str) -> str {
+    let clean = sanitize_text(text)
+    let out = std.bytes.Bytes.with_capacity(clean.len())
+    for i in 0u64..clean.len() {
+        let b = clean.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn callback_html_response(status: u16, app_name: str, title: str, message: str) -> str {
+    let display_app = if app_name.is_empty() { "this application" } else { app_name }
+    let esc_app = html_escape(display_app)
+    let esc_title = html_escape(title)
+    let esc_msg = html_escape(message)
+    let body = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>${esc_app} - ${esc_title}</title></head><body><h1>${esc_title}</h1><p>${esc_msg}</p><p>${esc_app}</p></body></html>"
+    let reason = http.reason(status)
+    let reason_str = if reason.is_empty() { "Error" } else { reason }
+    "HTTP/1.1 ${status} ${reason_str}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn is_valid_listener_host(host_header: str, expected_host: RedirectHost, port: u16) -> bool {
+    if std.text.eq_ignore_ascii_case(host_header, "127.0.0.1:$port")
+        || (port == 80u16 && std.text.eq_ignore_ascii_case(host_header, "127.0.0.1"))
+    {
+        return true
+    }
+    match expected_host {
+        .Ip => false
+        .Localhost =>
+            std.text.eq_ignore_ascii_case(host_header, "localhost:$port")
+                || std.text.eq_ignore_ascii_case(host_header, "[::1]:$port")
+                || (port == 80u16
+                    && (std.text.eq_ignore_ascii_case(host_header, "localhost")
+                        || std.text.eq_ignore_ascii_case(host_header, "[::1]")))
+    }
+}
+
+priv struct UniqueParam {
+    priv count: u64 = 0u64
+    priv value: str = ""
+}
+
+priv fn count_query_param(query: str, wanted: str) -> UniqueParam {
+    let count: u64 = 0u64
+    let value = ""
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let (raw_k, raw_v) = match try part.split_once("=") {
+            .Ok(pair) => (pair.before.clone(), pair.after.clone())
+            .Err(_) => (part.clone(), "")
+        }
+        let k = ""
+        std.enc.push_percent_decode_form_lossy(mut k, raw_k)
+        if k == wanted {
+            count += 1u64
+            if count == 1u64 && !raw_v.is_empty() {
+                std.enc.push_percent_decode_form_lossy(mut value, raw_v)
+            }
+        }
+    }
+    UniqueParam { count, value }
+}
+
+priv fn collect_callback_secrets(base_secrets: [str], code_val: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in base_secrets {
+        if !s.is_empty() { out.push(s.clone()) }
+    }
+    if !code_val.is_empty() { out.push(code_val.clone()) }
+    out
+}
+
+priv fn check_callback_issuer(
+    query: str,
+    expected_issuer: str,
+    require_iss: bool,
+) -> Option<Error> {
+    let iss = count_query_param(query, "iss")
+    if iss.count > 1u64 {
+        return .Some(Error.Protocol { detail: "callback contains duplicate iss parameter" })
+    }
+    if expected_issuer.is_empty() { return .None }
+    if iss.count == 1u64 && iss.value != expected_issuer {
+        return .Some(Error.Protocol { detail: "callback issuer mismatch" })
+    }
+    if require_iss && iss.count == 0u64 {
+        return .Some(Error.Protocol { detail: "callback missing required iss parameter" })
+    }
+    .None
+}
+
+/// Validates callback query parameters once method, path, and host have been verified.
+/// Returns `.None` when `state` is missing, duplicated, or mismatched (must not end the wait).
+priv fn evaluate_callback_query(
+    query: str,
+    expected_state: str,
+    expected_issuer: str,
+    require_iss: bool,
+    secrets: [str],
+) -> Option<Result<Secret, Error>> {
+    let st = count_query_param(query, "state")
+    if st.count != 1u64 || st.value.is_empty() || !std.crypto.ct_eq(st.value, expected_state) {
+        return .None
+    }
+    if check_callback_issuer(query, expected_issuer, require_iss) is .Some(iss_err) {
+        return .Some(.Err(iss_err))
+    }
+    let code_p = count_query_param(query, "code")
+    let err_p = count_query_param(query, "error")
+    if err_p.count > 1u64 {
+        return .Some(.Err(Error.Protocol { detail: "callback contains duplicate error parameter" }))
+    }
+    let desc_p = count_query_param(query, "error_description")
+    if desc_p.count > 1u64 {
+        return .Some(.Err(Error.Protocol { detail: "callback contains duplicate error_description parameter" }))
+    }
+    if err_p.count == 1u64 && !err_p.value.is_empty() {
+        let all_secrets = collect_callback_secrets(secrets, code_p.value)
+        defer wipe_str_vec(mut all_secrets)
+        let cleaned_code = redact_text(err_p.value, all_secrets.view_of())
+        let code = if cleaned_code.is_empty() { "unknown_error" } else { cleaned_code }
+        let desc = redact_text(desc_p.value, all_secrets.view_of())
+        let err = if code == "access_denied" {
+            Error.Denied { code, description: desc }
+        } else {
+            Error.OAuth { code, description: desc, status: 0u16 }
+        }
+        return .Some(.Err(err))
+    }
+    if code_p.count > 1u64 {
+        return .Some(.Err(Error.Protocol { detail: "callback contains duplicate code parameter" }))
+    }
+    if code_p.count == 0u64 || code_p.value.is_empty() {
+        return .Some(.Err(Error.Protocol { detail: "callback missing authorization code" }))
+    }
+    .Some(.Ok(Secret.new(code_p.value)))
+}
+
+priv struct CallbackDecision {
+    priv response: str
+    priv outcome: Option<Result<Secret, Error>> = .None
+}
+
+priv struct CallbackExpect {
+    priv host: RedirectHost
+    priv port: u16
+    priv path: str
+    priv state: str
+    priv issuer: str
+    priv app_name: str
+    priv require_iss: bool = false
+    priv secrets: Vec<str> = []
+}
+
+priv fn is_http_tchar(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
+        || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_valid_header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0u64..name.len() {
+        if !is_http_tchar(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn trim_http_ows(s: str) -> Option<str> {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b != '\t' && (b < 0x20u8 || b == 0x7Fu8) {
+            return .None
+        }
+    }
+    while start < end && (s.byte(start) == ' ' || s.byte(start) == '\t') { start += 1u64 }
+    while end > start && (s.byte(end - 1u64) == ' ' || s.byte(end - 1u64) == '\t') { end -= 1u64 }
+    .Some(s[start..end].clone())
+}
+
+priv fn check_body_size_header(name: str, val: str, head_len: u64, app_name: str) -> Option<CallbackDecision> {
+    if std.text.eq_ignore_ascii_case(name, "Transfer-Encoding") {
+        return .Some(CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Transfer-Encoding is not accepted on callback requests.") })
+    }
+    if std.text.eq_ignore_ascii_case(name, "Content-Length") {
+        let parsed: Option<u64> = try std.num.parse_u64(val)
+        let .Some(clen) = parsed else {
+            return .Some(CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Invalid Content-Length header.") })
+        }
+        if std.u64.saturating_add(head_len, clen) > MAX_CALLBACK_HEAD_BYTES {
+            return .Some(CallbackDecision { response: callback_html_response(413u16, app_name, "Request too large", "This request exceeded the callback size limit.") })
+        }
+    }
+    .None
+}
+
+priv fn parse_callback_headers_host(lines: [str], head_len: u64, app_name: str) -> Result<str, CallbackDecision> {
+    let host_count: u64 = 0u64
+    let host_val = ""
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { break }
+        let .Ok(kv) = (try line.split_once(":")) else {
+            return .Err(CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Malformed HTTP header.") })
+        }
+        if !is_valid_header_name(kv.before) {
+            return .Err(CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP header name.") })
+        }
+        let .Some(val) = trim_http_ows(kv.after) else {
+            return .Err(CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP header value.") })
+        }
+        if check_body_size_header(kv.before, val, head_len, app_name) is .Some(dec) {
+            return .Err(dec)
+        }
+        if std.text.eq_ignore_ascii_case(kv.before, "Host") {
+            host_count += 1u64
+            host_val = val
+        }
+    }
+    if host_count != 1u64 {
+        return .Err(CallbackDecision { response: callback_html_response(400u16, app_name, "Invalid host", "The Host header does not match this sign-in listener.") })
+    }
+    .Ok(host_val)
+}
+
+priv fn has_bare_line_endings(lines: [str]) -> bool {
+    for line in lines {
+        if line.contains("\n") || line.contains("\r") { return true }
+    }
+    false
+}
+
+priv fn callback_error_page_message(err: Error) -> str {
+    match err {
+        .Denied { .. } => "Authorization was denied. You may close this tab and return to your terminal."
+        .OAuth { code, .. } => {
+            if code.contains("<secret>") {
+                "Sign-in failed. You may close this tab and return to your terminal."
+            } else {
+                "Sign-in failed (${code}). You may close this tab and return to your terminal."
+            }
+        }
+        _ => "Sign-in could not be completed. You may close this tab and return to your terminal."
+    }
+}
+
+priv fn evaluate_callback_request(
+    head: str,
+    oversized: bool,
+    expect: CallbackExpect,
+) -> CallbackDecision {
+    let app_name = expect.app_name
+    if oversized {
+        return CallbackDecision { response: callback_html_response(431u16, app_name, "Request too large", "This request exceeded the callback size limit.") }
+    }
+    let lines = head.split("\r\n")
+    if lines.is_empty() || has_bare_line_endings(lines.view_of()) {
+        return CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP request.") }
+    }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() != 3u64 || (req_parts[2] != "HTTP/1.1" && req_parts[2] != "HTTP/1.0") {
+        return CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP request line.") }
+    }
+    let host_val = match parse_callback_headers_host(lines.view_of(), head.len() + 4u64, app_name) {
+        .Ok(h) => h
+        .Err(dec) => return dec
+    }
+    if !is_valid_listener_host(host_val, expect.host, expect.port) {
+        return CallbackDecision { response: callback_html_response(400u16, app_name, "Invalid host", "The Host header does not match this sign-in listener.") }
+    }
+    if req_parts[0] != "GET" {
+        return CallbackDecision { response: callback_html_response(405u16, app_name, "Method not allowed", "Only GET requests are accepted by this sign-in listener.") }
+    }
+    let target = req_parts[1]
+    if target.contains("#") {
+        return CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Unexpected fragment in callback target.") }
+    }
+    let (path, query) = match try target.split_once("?") {
+        .Ok(p) => (p.before.clone(), p.after.clone())
+        .Err(_) => (target.clone(), "")
+    }
+    if path != expect.path {
+        return CallbackDecision { response: callback_html_response(404u16, app_name, "Not found", "This path is not the sign-in callback.") }
+    }
+    match evaluate_callback_query(query, expect.state, expect.issuer, expect.require_iss, expect.secrets.view_of()) {
+        .None => CallbackDecision {
+            response: callback_html_response(400u16, app_name, "Invalid sign-in state", "This callback does not match the active sign-in session."),
+        }
+        .Some(.Ok(code)) => CallbackDecision {
+            response: callback_html_response(200u16, app_name, "Sign-in complete", "You may close this tab and return to your terminal."),
+            outcome: .Some(.Ok(code)),
+        }
+        .Some(.Err(err)) => CallbackDecision {
+            response: callback_html_response(400u16, app_name, "Sign-in failed", callback_error_page_message(err)),
+            outcome: .Some(.Err(err)),
+        }
+    }
+}

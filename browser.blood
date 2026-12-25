@@ -239,6 +239,10 @@ pub fn Attempt.wait(a: Attempt) -> Token needs { http.Client, std.sys.Net, std.s
     if a.shared.with({ mut st => st.outcome.clone() }) is .Some(res) {
         return res?
     }
+    let ver_str = a.pkce.verifier.reveal()
+    defer std.text.zeroize(mut ver_str)
+    let cb_secrets = collect_provider_secrets(a.provider, [ver_str.clone()])
+    defer wipe_str_vec(mut cb_secrets)
     let code_res = try callback_wait(
         a.listener,
         a.state,
@@ -247,6 +251,7 @@ pub fn Attempt.wait(a: Attempt) -> Token needs { http.Client, std.sys.Net, std.s
         a.options.timeout_ms,
         a.wake,
         a.provider.require_iss,
+        cb_secrets,
     )
     // Local wait timeouts or scope cancellations must NOT seal `Attempt`, so a later `Attempt.redeem` can still succeed.
     match code_res {
@@ -293,7 +298,11 @@ pub fn Attempt.redeem(a: Attempt, callback_url: str) -> Token needs { http.Clien
     if path != a.listener.path {
         fail Error.Protocol { detail: "callback URL path does not match this login" }
     }
-    let .Some(code_res) = evaluate_callback_query(query, a.state, a.provider.issuer, a.provider.require_iss) else {
+    let ver_str = a.pkce.verifier.reveal()
+    defer std.text.zeroize(mut ver_str)
+    let cb_secrets = collect_provider_secrets(a.provider, [ver_str.clone()])
+    defer wipe_str_vec(mut cb_secrets)
+    let .Some(code_res) = evaluate_callback_query(query, a.state, a.provider.issuer, a.provider.require_iss, cb_secrets.view_of()) else {
         fail Error.Protocol { detail: "callback URL state does not match this login" }
     }
     attempt_finish(a, move code_res, true)?

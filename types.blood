@@ -107,29 +107,55 @@ pub struct Token {
     pub expires: Option<std.time.Timestamp> = .None
 }
 
+priv fn collect_token_secrets(t: Token) -> Vec<str> from {} {
+    let out: Vec<str> = []
+    if !t.access.is_empty() { out.push(t.access.reveal()) }
+    if t.refresh is .Some(rt) && !rt.is_empty() { out.push(rt.reveal()) }
+    if t.id is .Some(it) && !it.is_empty() { out.push(it.reveal()) }
+    out
+}
+
+priv fn redact_token_scopes(t: Token) -> Vec<str> {
+    let secs = collect_token_secrets(t)
+    defer wipe_str_vec(mut secs)
+    let out: Vec<str> = []
+    for sc in t.scopes {
+        let clean = redact_text(sc, secs.view_of())
+        if !clean.is_empty() { out.push(clean) }
+    }
+    out
+}
+
+priv fn format_token_show(t: Token) -> str from {} {
+    let secs = collect_token_secrets(t)
+    defer wipe_str_vec(mut secs)
+    let out = "Token { access: <secret>, refresh: "
+    if t.refresh is .Some(_) { out.push("Some(<secret>)") } else { out.push("None") }
+    out.push(", id: ")
+    if t.id is .Some(_) { out.push("Some(<secret>)") } else { out.push("None") }
+    out.push(", kind: ")
+    out.push(redact_text(t.kind, secs.view_of()))
+    out.push(", scopes: [")
+    for i in 0u64..t.scopes.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(redact_text(t.scopes[i], secs.view_of()))
+    }
+    out.push("], expires: ")
+    match t.expires {
+        .Some(ts) => {
+            out.push("Some(")
+            out.push(std.time.format_rfc3339(ts))
+            out.push(")")
+        }
+        .None => out.push("None")
+    }
+    out.push(" }")
+    out
+}
+
 impl std.Show for Token {
     fn show(t: Token, mut s: str) {
-        s.push("Token { access: <secret>, refresh: ")
-        if t.refresh is .Some(_) { s.push("Some(<secret>)") } else { s.push("None") }
-        s.push(", id: ")
-        if t.id is .Some(_) { s.push("Some(<secret>)") } else { s.push("None") }
-        s.push(", kind: ")
-        s.push(sanitize_text(t.kind))
-        s.push(", scopes: [")
-        for i in 0u64..t.scopes.len() {
-            if i > 0u64 { s.push(", ") }
-            s.push(sanitize_text(t.scopes[i]))
-        }
-        s.push("], expires: ")
-        match t.expires {
-            .Some(ts) => {
-                s.push("Some(")
-                s.push(std.time.format_rfc3339(ts))
-                s.push(")")
-            }
-            .None => s.push("None")
-        }
-        s.push(" }")
+        s.push(format_token_show(t))
     }
 }
 
@@ -288,7 +314,7 @@ impl std.Show for Error {
 }
 
 /// Removes ASCII control characters (0x00..0x1F, 0x7F), Unicode C1 controls (U+0080..U+009F), Unicode Bidi formatting controls, and Unicode line/paragraph separators so untrusted text cannot inject terminal escapes, newlines, or Trojan-Source spoofing.
-priv fn sanitize_text(text: str) -> str {
+priv fn sanitize_text(text: str) -> str from {} {
     let out = std.bytes.Bytes.with_capacity(text.len())
     for ch in text.chars() {
         if is_unsafe_char(ch) { continue }
@@ -355,21 +381,59 @@ priv fn replace_percent_encoded(text: str, needle: str) -> str {
     if matched { out.to_str() ?? text.clone() } else { text.clone() }
 }
 
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Replaces occurrences of a short (< 4 byte) secret only on non-alphanumeric token boundaries so toy values like `"a"` do not corrupt OAuth error codes such as `"invalid_grant"`.
+priv fn replace_bounded_short(text: str, needle: str) -> str {
+    if needle.is_empty() || text.len() < needle.len() { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0u64
+    let matched = false
+    while i < text.len() {
+        let can_match = i + needle.len() <= text.len()
+            && (i == 0u64 || !is_ascii_alnum(text.byte(i - 1u64)))
+            && (i + needle.len() == text.len() || !is_ascii_alnum(text.byte(i + needle.len())))
+        if can_match && match_percent_at(text, i, needle) {
+            out.push_str("<secret>")
+            i += needle.len()
+            matched = true
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1u64
+        }
+    }
+    if matched { out.to_str() ?? text.clone() } else { text.clone() }
+}
+
 /// Sanitizes `text` and replaces any non-empty secret (and its raw or percent-encoded forms, uppercase or lowercase hex) with `<secret>`.
-priv fn redact_text(text: str, secrets: [str]) -> str {
+priv fn redact_text(text: str, secrets: [str]) -> str from {} {
     let out = sanitize_text(text)
     for sec in secrets {
         if sec.is_empty() { continue }
         let clean_sec = sanitize_text(sec)
-        if !clean_sec.is_empty() && out.contains(clean_sec) {
-            out = out.replace(clean_sec, "<secret>")
+        if !clean_sec.is_empty() {
+            if clean_sec.len() < 4u64 {
+                out = replace_bounded_short(out, clean_sec)
+            } else if out.contains(clean_sec) {
+                out = out.replace(clean_sec, "<secret>")
+            }
         }
         let form_sec = ""
         std.enc.push_percent(mut form_sec, sec, .Form)
-        out = replace_percent_encoded(out, form_sec)
+        if form_sec.len() >= 4u64 {
+            out = replace_percent_encoded(out, form_sec)
+        } else {
+            out = replace_bounded_short(out, form_sec)
+        }
         let comp_sec = ""
         std.enc.push_percent(mut comp_sec, sec, .Component)
-        out = replace_percent_encoded(out, comp_sec)
+        if comp_sec.len() >= 4u64 {
+            out = replace_percent_encoded(out, comp_sec)
+        } else {
+            out = replace_bounded_short(out, comp_sec)
+        }
     }
     out
 }

@@ -69,9 +69,9 @@ test "Attempt.wait timeout or cancellation does not poison subsequent Attempt.re
 
 test "device flow wakes immediately on cancellation during live sleep and performs final poll at deadline" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
-        // 1. Live clock cancellation wakes promptly (< 400ms) instead of hanging for full 1000ms interval.
+        // 1. Live clock cancellation wakes promptly during a 10s poll sleep without issuing a second poll.
         with_scripted_server([
-            json_reply(200u16, "{\"device_code\":\"dc1\",\"user_code\":\"U1\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":60,\"interval\":1}"),
+            json_reply(200u16, "{\"device_code\":\"dc1\",\"user_code\":\"U1\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":60,\"interval\":10}"),
             json_reply(400u16, "{\"error\":\"authorization_pending\"}"),
         ]) { srv =>
             let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
@@ -79,7 +79,6 @@ test "device flow wakes immediately on cancellation during live sleep and perfor
             defer std.sync.Shared.release_mutex(move log)
             let inner = std.sync.Mutex.new<Option<Result<Token, Error>>>(.None)
             defer { let _ = std.sync.Mutex.into_inner(move inner) }
-            let t0 = std.sync.wait_clock_ns()
             let did_timeout = provide { RecordingPrompt(move log.share()) } {
                 try {
                     with_timeout(std.time.millis(60)) {
@@ -91,9 +90,8 @@ test "device flow wakes immediately on cancellation during live sleep and perfor
                     std.tasks.Timeout {} => true
                 }
             }
-            let elapsed_ms = (std.sync.wait_clock_ns() - t0) / 1_000_000u64
             assert did_timeout
-            assert elapsed_ms < 400u64
+            assert srv.request_count() == 1u64
             assert inner.with { mut o => o is .Some(.Err(.Cancelled)) }
         }?
 
@@ -294,7 +292,7 @@ test "redaction covers lowercase percent-encoding and Basic auth credentials, an
     let disc = Discovery { issuer: "https://a.test", token_url: "https://a.test/t", token_endpoint_auth_methods: ["client_secret_basic"] }
     assert std.text.show(disc).contains("client_secret_basic")
 
-    // Cancelled logout returns Error.Cancelled consistently on MemoryStore and keeps record intact.
+    // Cancelled logout returns Error.Cancelled consistently on MemoryStore and still removes the local record unconditionally.
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
         with_scripted_server([.Hang]) { srv =>
             let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
@@ -313,7 +311,7 @@ test "redaction covers lowercase percent-encoding and Basic auth credentials, an
                 }
                 srv.release()
                 assert did_to && box.with { mut o => o is .Some(.Err(.Cancelled)) }
-                assert Store.load("a")? is .Some(_)
+                assert Store.load("a")? is .None
             }
         }?
     }

@@ -192,7 +192,7 @@ priv fn decode_account_entry(name: str, val: std.json.Value, display_path: str) 
     let kind = match json_obj_get(ks, vs, "token_type") {
         .None | .Some(.Null) => "Bearer"
         .Some(.Str { value }) if std.text.eq_ignore_ascii_case(value, "bearer") || value.is_empty() => "Bearer"
-        .Some(.Str { value }) => value
+        .Some(.Str { .. }) => fail Error.Store { path: display_path.clone(), detail: "unsupported token_type in token store" }
         _ => fail Error.Store { path: display_path.clone(), detail: "token_type must be a string" }
     }
     let scopes: Vec<str> = []
@@ -456,7 +456,7 @@ pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
             out.push(AccountInfo {
                 name: entry.name.clone(),
                 expires: entry.token.expires,
-                scopes: entry.token.scopes.clone(),
+                scopes: redact_token_scopes(entry.token),
                 has_refresh: entry.token.refresh is .Some(_),
             })
         }
