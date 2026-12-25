@@ -1,0 +1,240 @@
+/// Stage 2 tests for the loopback callback listener and port selection (criteria 3, 4, 16).
+namespace login
+
+priv fn send_raw_http(port: u16, raw_req: str) -> str needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let conn = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer srv_fd_close(move conn)
+    let _ = srv_send_all(conn, std.bytes.of_str(raw_req))
+    let out = std.bytes.Bytes.new()
+    loop {
+        if !srv_ready(conn, .Readable) { break }
+        let n = std.sys.Net.recv_upto(conn, mut out, 65_536u64) ?? 0u64
+        if n == 0u64 { break }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn assert_page_headers(resp: str) {
+    assert resp.contains("Content-Type: text/html; charset=utf-8")
+    assert resp.contains("Cache-Control: no-store")
+    assert resp.contains("Referrer-Policy: no-referrer")
+    assert resp.contains("Content-Security-Policy: default-src 'none'")
+}
+
+test "callback listener rejects bad methods, paths, hosts, states, oversized heads, and accepts only valid callback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = callback_bind(Redirect { host: .Ip, ports: [], path: "/auth/callback" })?
+        let port = listener.port
+        let wake = std.sync.Channel.unbounded<Result<Secret, Error>>()
+        defer std.sync.Channel.release(move wake)
+        defer callback_close(move listener)
+        let host = "127.0.0.1:$port"
+
+        scope {
+            let waiter = fork {
+                callback_wait(listener, "good-state-1234567890", "https://issuer.example.test", "My<App>&\"'", 10_000u64, wake)?
+            }
+            // Wrong path.
+            let r1 = (try send_raw_http(port, "GET /favicon.ico HTTP/1.1\r\nHost: $host\r\n\r\n")).ok() ?? ""
+            assert r1.starts_with("HTTP/1.1 404")
+            assert_page_headers(r1)
+            assert r1.contains("My&lt;App&gt;&amp;&quot;&#39;")
+
+            // Wrong method.
+            let r2 = (try send_raw_http(port, "POST /auth/callback?state=good-state-1234567890&code=bad HTTP/1.1\r\nHost: $host\r\nContent-Length: 0\r\n\r\n")).ok() ?? ""
+            assert r2.starts_with("HTTP/1.1 405")
+            assert_page_headers(r2)
+
+            // Wrong Host (DNS rebinding / cross-origin).
+            let r3 = (try send_raw_http(port, "GET /auth/callback?state=good-state-1234567890&code=bad HTTP/1.1\r\nHost: evil.example.test:$port\r\n\r\n")).ok() ?? ""
+            assert r3.starts_with("HTTP/1.1 400")
+            assert_page_headers(r3)
+
+            // Duplicate Host header.
+            let r4 = (try send_raw_http(port, "GET /auth/callback?state=good-state-1234567890&code=bad HTTP/1.1\r\nHost: $host\r\nHost: evil.test\r\n\r\n")).ok() ?? ""
+            assert r4.starts_with("HTTP/1.1 400")
+            assert_page_headers(r4)
+
+            // Wrong state WITH error param must NOT end the wait.
+            let r5 = (try send_raw_http(port, "GET /auth/callback?state=wrong&error=access_denied HTTP/1.1\r\nHost: $host\r\n\r\n")).ok() ?? ""
+            assert r5.starts_with("HTTP/1.1 400")
+            assert_page_headers(r5)
+
+            // Missing state.
+            let r6 = (try send_raw_http(port, "GET /auth/callback?code=no-state HTTP/1.1\r\nHost: $host\r\n\r\n")).ok() ?? ""
+            assert r6.starts_with("HTTP/1.1 400")
+            assert_page_headers(r6)
+
+            // Oversized request head (> 16 KiB).
+            let pad = std.bytes.Bytes.with_capacity(17_000u64)
+            pad.push_str("GET /auth/callback?state=good-state-1234567890&code=x HTTP/1.1\r\nHost: $host\r\nX-Pad: ")
+            for _ in 0u64..16_600u64 { pad.push_byte('a') }
+            pad.push_str("\r\n\r\n")
+            let pad_str = (try pad.to_str()).ok() ?? ""
+            let r7 = (try send_raw_http(port, pad_str)).ok() ?? ""
+            assert r7.starts_with("HTTP/1.1 431") || r7.starts_with("HTTP/1.1 400")
+            assert_page_headers(r7)
+
+            // Finally, a valid callback ends the wait and never leaks the code on the page.
+            let r_ok = (try send_raw_http(port, "GET /auth/callback?state=good-state-1234567890&code=secret-code-999&iss=https%3A%2F%2Fissuer.example.test HTTP/1.1\r\nHost: $host\r\n\r\n")).ok() ?? ""
+            assert r_ok.starts_with("HTTP/1.1 200")
+            assert_page_headers(r_ok)
+            assert !r_ok.contains("secret-code-999")
+            assert r_ok.contains("My&lt;App&gt;&amp;&quot;&#39;")
+
+            let code = std.tasks.Task.join(move waiter)?
+            assert code.reveal() == "secret-code-999"
+        }
+    }
+}
+
+test "callback listener handles silent and slow connections side by side without delaying valid callback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = callback_bind(Redirect { host: .Ip, ports: [], path: "/cb" })?
+        let port = listener.port
+        let wake = std.sync.Channel.unbounded<Result<Secret, Error>>()
+        defer std.sync.Channel.release(move wake)
+        defer callback_close(move listener)
+        let host = "127.0.0.1:$port"
+
+        scope {
+            let waiter = fork {
+                callback_wait(listener, "st-parallel", "", "Demo", 5_000u64, wake)?
+            }
+            // Open a silent connection that sends nothing, and a slow connection that sends a partial request.
+            let silent = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+            let slow = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+            let conns_ok = match (move silent, move slow) {
+                (.Ok(s1), .Ok(s2)) => {
+                    defer srv_fd_close(move s1)
+                    defer srv_fd_close(move s2)
+                    let _ = srv_send_all(s2, b"GET /cb?state=st-parallel")
+                    let r_bad = fork {
+                        try send_raw_http(port, "GET /nope HTTP/1.1\r\nHost: $host\r\n\r\n")
+                    }
+                    let r_good = fork {
+                        try send_raw_http(port, "GET /cb?state=st-parallel&code=fast-code HTTP/1.1\r\nHost: $host\r\n\r\n")
+                    }
+                    let good_resp = std.tasks.Task.join_ok(move r_good)
+                    let bad_resp = std.tasks.Task.join_ok(move r_bad)
+                    assert bad_resp is .Ok(_) || bad_resp is .Err(_)
+                    good_resp is .Ok(t) && t.starts_with("HTTP/1.1 200")
+                }
+                (.Ok(s1), .Err(_)) => { srv_fd_close(move s1); false }
+                (.Err(_), .Ok(s2)) => { srv_fd_close(move s2); false }
+                (.Err(_), .Err(_)) => false
+            }
+            let code_res = std.tasks.Task.join(move waiter)
+            assert conns_ok
+            assert code_res is .Ok(code) && code.reveal() == "fast-code"
+        }
+    }
+}
+
+test "callback listener ends on matching-state error, RFC 9207 issuer mismatch, deadline, and cancellation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Error callback with matching state ends wait and escapes HTML.
+        let l1 = callback_bind(Redirect { host: .Ip, ports: [], path: "/cb" })?
+        let p1 = l1.port
+        let w1 = std.sync.Channel.unbounded<Result<Secret, Error>>()
+        defer std.sync.Channel.release(move w1)
+        defer callback_close(move l1)
+        scope {
+            let t = fork { callback_wait(l1, "st-err", "", "App", 5_000u64, w1)? }
+            let resp = (try send_raw_http(p1, "GET /cb?state=st-err&error=access_denied&error_description=%3Cscript%3Ebad%3C%2Fscript%3E HTTP/1.1\r\nHost: 127.0.0.1:$p1\r\n\r\n")).ok() ?? ""
+            let res = std.tasks.Task.join(move t)
+            assert resp.starts_with("HTTP/1.1 400")
+            assert_page_headers(resp)
+            assert !resp.contains("<script>")
+            assert res is .Err(.Denied { code: "access_denied", .. })
+        }
+
+        // RFC 9207 issuer mismatch ends wait with Protocol error.
+        let l2 = callback_bind(Redirect { host: .Ip, ports: [], path: "/cb" })?
+        let p2 = l2.port
+        let w2 = std.sync.Channel.unbounded<Result<Secret, Error>>()
+        defer std.sync.Channel.release(move w2)
+        defer callback_close(move l2)
+        scope {
+            let t = fork { callback_wait(l2, "st-iss", "https://expected.test", "App", 5_000u64, w2)? }
+            let resp = (try send_raw_http(p2, "GET /cb?state=st-iss&code=c1&iss=https%3A%2F%2Fwrong.test HTTP/1.1\r\nHost: 127.0.0.1:$p2\r\n\r\n")).ok() ?? ""
+            let res = std.tasks.Task.join(move t)
+            assert resp.starts_with("HTTP/1.1 400")
+            assert_page_headers(resp)
+            assert res is .Err(.Protocol { .. })
+        }
+
+        // Deadline ends wait with TimedOut.
+        let l3 = callback_bind(Redirect { host: .Ip, ports: [], path: "/cb" })?
+        let w3 = std.sync.Channel.unbounded<Result<Secret, Error>>()
+        defer std.sync.Channel.release(move w3)
+        defer callback_close(move l3)
+        assert (try callback_wait(l3, "st-to", "", "App", 60u64, w3)) is .Err(.TimedOut { .. })
+
+        // Scope cancellation ends wait immediately with Cancelled.
+        let l4 = callback_bind(Redirect { host: .Ip, ports: [], path: "/cb" })?
+        let w4 = std.sync.Channel.unbounded<Result<Secret, Error>>()
+        defer std.sync.Channel.release(move w4)
+        defer callback_close(move l4)
+        let cancel_res = try {
+            with_timeout(std.time.millis(60)) {
+                try callback_wait(l4, "st-cancel", "", "App", 30_000u64, w4)
+            }
+        } catch {
+            std.tasks.Timeout {} => Result<Secret, Error>.Err(.Cancelled)
+        }
+        assert cancel_res is .Err(.Cancelled)
+    }
+}
+
+test "callback port selection picks any free port, falls back to second port, and names taken ports on failure" {
+    provide { std.sys.Host } {
+        // Any free port.
+        let free = callback_bind(Redirect { host: .Ip, ports: [], path: "/cb" })?
+        assert free.port > 0u16
+        assert free.redirect_uri == "http://127.0.0.1:${free.port}/cb"
+        callback_close(move free)
+
+        // Hold two ports busy.
+        let busy1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: false })?
+        let p1 = match try std.sys.Net.local_port(busy1) {
+            .Ok(p) => p
+            .Err(e) => { srv_fd_close(move busy1); fail e }
+        }
+        defer srv_fd_close(move busy1)
+        let busy2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: false })?
+        let p2 = match try std.sys.Net.local_port(busy2) {
+            .Ok(p) => p
+            .Err(e) => { srv_fd_close(move busy2); fail e }
+        }
+        defer srv_fd_close(move busy2)
+
+        // Pick a third port we release immediately so it is free for fallback.
+        let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let p_free = match try std.sys.Net.local_port(probe) {
+            .Ok(p) => p
+            .Err(e) => { srv_fd_close(move probe); fail e }
+        }
+        srv_fd_close(move probe)
+
+        // Second port selected when first is taken.
+        let fallback = callback_bind(Redirect { host: .Localhost, ports: [p1, p_free], path: "/auth/callback" })?
+        assert fallback.port == p_free
+        assert fallback.redirect_uri == "http://localhost:$p_free/auth/callback"
+        callback_close(move fallback)
+
+        // All ports taken -> BindFailed naming every configured port.
+        let failed = try callback_bind(Redirect { host: .Ip, ports: [p1, p2], path: "/cb" })
+        match move failed {
+            .Ok(l) => {
+                callback_close(move l)
+                assert false
+            }
+            .Err(e) => {
+                assert e is .BindFailed { ports, .. } && ports == [p1, p2]
+                let text = std.text.show(e)
+                assert text.contains(std.text.show(p1)) && text.contains(std.text.show(p2))
+            }
+        }
+    }
+}

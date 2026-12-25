@@ -1,0 +1,270 @@
+/// Stage 2 tests for browser flow, Attempt.redeem, Prompt, and Browser.System (criteria 2, 5, 16, 17).
+namespace login
+
+priv struct PromptLog {
+    priv steps: Vec<Step> = []
+    priv rendered: Vec<str> = []
+}
+
+priv fn release_prompt_log(move log: std.sync.Shared<std.sync.Mutex<PromptLog>>) {
+    std.sync.Shared.release_mutex(move log)
+}
+
+priv layer RecordingPrompt(move log: std.sync.Shared<std.sync.Mutex<PromptLog>>): Prompt {
+    defer release_prompt_log(move log)
+    fn show(step: Step) {
+        let text = std.text.show(step)
+        std.sync.Shared.with_mutex(log, { mut l =>
+            l.steps.push(step.clone())
+            l.rendered.push(text.clone())
+        })
+    }
+}
+
+priv fn parse_query_val(url: str, wanted: str) -> Option<str> {
+    let .Ok(parts) = (try url.split_once("?")) else { return .None }
+    for pair in parts.after.split("&") {
+        let .Ok(kv) = (try pair.split_once("=")) else { continue }
+        let k = ""
+        std.enc.push_percent_decode_form_lossy(mut k, kv.before)
+        if k == wanted {
+            let v = ""
+            std.enc.push_percent_decode_form_lossy(mut v, kv.after)
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn release_url_sink(move sink: std.sync.Sink<str>) {
+    std.sync.Sink.release(move sink)
+}
+
+/// Browser layer that captures the authorize URL onto a channel so `open` returns immediately like a real OS launcher.
+priv layer SimBrowser(move sink: std.sync.Sink<str>): Browser {
+    defer release_url_sink(move sink)
+    fn open(url: str) -> bool {
+        let _ = sink.try_send(url.clone())
+        true
+    }
+}
+
+priv fn run_sim_browser(
+    url_ch: std.sync.Channel<str>,
+    seen_auth_url: std.sync.Mutex<str>,
+    page_box: std.sync.Mutex<str>,
+    code: str,
+) needs { std.sys.Net, std.sys.Poll } {
+    if (try url_ch.recv()) is .Ok(u) {
+        seen_auth_url.with { mut s => s = u.clone() }
+        if parse_query_val(u, "redirect_uri") is .Some(redir) {
+            if parse_query_val(u, "state") is .Some(state) {
+                if (try http.parse_url(redir)) is .Ok(parsed) {
+                    let host_hdr = if parsed.host == "localhost" { "localhost:${parsed.port}" } else { "127.0.0.1:${parsed.port}" }
+                    let raw = "GET ${parsed.target}?code=${code}&state=${state} HTTP/1.1\r\nHost: ${host_hdr}\r\n\r\n"
+                    if (try send_raw_http(parsed.port, raw)) is .Ok(resp) {
+                        page_box.with { mut p => p = resp.clone() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "browser flow completes end-to-end with PKCE, redirect_uri, and client auth in Body and Basic" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        for mode in [SecretIn.Body, SecretIn.Basic] {
+            let reply = json_reply(200u16, "{\"access_token\":\"browser-acc-secret\",\"refresh_token\":\"browser-ref-secret\",\"id_token\":\"browser-id-secret\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"openid email\"}")
+            with_scripted_server([reply]) { srv =>
+                let prov = Provider {
+                    authorize_url: srv.url("/authorize"),
+                    token_url: srv.url("/token"),
+                    client_id: "cli-app",
+                    client_secret: .Some(Secret.new("cli-client-secret-777")),
+                    secret_in: mode,
+                    scopes: ["openid", "email"],
+                    redirect: Redirect { host: .Localhost, ports: [], path: "/auth/callback" },
+                }
+                let prompt_log = std.sync.Shared.new_mutex(PromptLog {})
+                defer std.sync.Shared.release_mutex(move prompt_log)
+                let url_ch = std.sync.Channel.unbounded<str>()
+                defer std.sync.Channel.release(move url_ch)
+                let seen_auth_url = std.sync.Mutex.new("")
+                defer { let _ = std.sync.Mutex.into_inner(move seen_auth_url) }
+                let page_box = std.sync.Mutex.new("")
+                defer { let _ = std.sync.Mutex.into_inner(move page_box) }
+
+                let tok_res = scope {
+                    let sim = fork {
+                        run_sim_browser(url_ch, seen_auth_url, page_box, "auth-code-secret-888")
+                    }
+                    let res = provide {
+                        RecordingPrompt(move prompt_log.share()),
+                        SimBrowser(move url_ch.sink()),
+                    } {
+                        try browser(prov, BrowserOptions { app_name: "TestCLI", timeout_ms: 5_000u64 })
+                    }
+                    std.sync.Channel.close(url_ch)
+                    std.tasks.Task.join_ok(move sim)
+                    res
+                }
+                let tok = tok_res?
+                let page = page_box.with { mut p => p.clone() }
+                assert page.starts_with("HTTP/1.1 200")
+                assert_page_headers(page)
+
+                assert tok.access.reveal() == "browser-acc-secret"
+                assert tok.refresh == .Some(Secret.new("browser-ref-secret"))
+                assert tok.id == .Some(Secret.new("browser-id-secret"))
+
+                // Provider checks challenge vs verifier, redirect_uri match, and client auth.
+                let auth_u = seen_auth_url.with { mut u => u.clone() }
+                let challenge = parse_query_val(auth_u, "code_challenge") ?? ""
+                let redir = parse_query_val(auth_u, "redirect_uri") ?? ""
+                assert parse_query_val(auth_u, "code_challenge_method") == .Some("S256")
+
+                let reqs = srv.requests()
+                assert reqs.len() == 1u64
+                let verifier = reqs[0].form_param("code_verifier") ?? ""
+                assert !verifier.is_empty()
+                assert pkce_challenge(verifier) == challenge
+                assert reqs[0].form_param("redirect_uri") == .Some(redir)
+                assert reqs[0].form_param("code") == .Some("auth-code-secret-888")
+                match mode {
+                    .Body => {
+                        assert reqs[0].form_param("client_secret") == .Some("cli-client-secret-777")
+                        assert reqs[0].header("Authorization") is .None
+                    }
+                    .Basic => {
+                        assert reqs[0].form_param("client_secret") is .None
+                        assert reqs[0].header("Authorization") is .Some(h) && h.starts_with("Basic ")
+                    }
+                }
+
+                // Criterion 16: no secret in prompt output, listener page, URL, or Token Show.
+                let prompt_texts = std.sync.Shared.with_mutex(prompt_log, { mut l => l.rendered.clone() })
+                assert prompt_texts.len() == 1u64
+                let secrets: Vec<str> = [
+                    "browser-acc-secret",
+                    "browser-ref-secret",
+                    "browser-id-secret",
+                    "cli-client-secret-777",
+                    "auth-code-secret-888",
+                    verifier,
+                ]
+                assert_no_secret(prompt_texts[0], secrets.view_of())
+                assert_no_secret(page, secrets.view_of())
+                assert_no_secret(std.text.show(tok), secrets.view_of())
+                assert_no_secret(auth_u, secrets.view_of())
+            }?
+        }
+    }
+}
+
+test "Attempt.redeem works sequentially and while another task waits, and rejects bad state, path, or host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let reply = json_reply(200u16, "{\"access_token\":\"redeemed-acc\",\"token_type\":\"Bearer\"}")
+        with_scripted_server([reply]) { srv =>
+            let prov = Provider {
+                authorize_url: srv.url("/authorize"),
+                token_url: srv.url("/token"),
+                client_id: "cli-app",
+                redirect: Redirect { host: .Ip, ports: [], path: "/cb" },
+            }
+            let attempt = Attempt.start(prov, BrowserOptions { timeout_ms: 10_000u64 })?
+            defer Attempt.close(move attempt)
+            let url = attempt.url()
+            let redir = parse_query_val(url, "redirect_uri") ?? ""
+            let state = parse_query_val(url, "state") ?? ""
+            let .Ok(parsed_redir) = (try http.parse_url(redir)) else { assert false; return }
+            let port = parsed_redir.port
+
+            scope {
+                let waiter = fork { attempt.wait()? }
+                // Bad state, bad path, bad host, bad port must all fail and NOT end wait.
+                assert (try attempt.redeem("${redir}?code=c1&state=wrong")) is .Err(.Protocol { .. })
+                assert (try attempt.redeem("http://127.0.0.1:${port}/wrong?code=c1&state=${state}")) is .Err(.Protocol { .. })
+                assert (try attempt.redeem("http://evil.example.test:${port}/cb?code=c1&state=${state}")) is .Err(.Protocol { .. })
+                assert (try attempt.redeem("http://127.0.0.1:1/cb?code=c1&state=${state}")) is .Err(.Protocol { .. })
+
+                // Valid pasted address finishes redeem AND ends concurrent wait with one exchange.
+                let t_redeem = try attempt.redeem("${redir}?code=pasted-code-1&state=${state}")
+                let t_wait = std.tasks.Task.join(move waiter)
+                assert t_redeem is .Ok(tr) && tr.access.reveal() == "redeemed-acc"
+                assert t_wait is .Ok(tw) && tw.access.reveal() == "redeemed-acc"
+                assert srv.request_count() == 1u64
+            }
+        }?
+    }
+}
+
+priv struct RecordedProcess {
+    priv cmds: Vec<std.sys.Command> = []
+}
+
+priv fn release_recorded_process(move rec: std.sync.Shared<std.sync.Mutex<RecordedProcess>>) {
+    std.sync.Shared.release_mutex(move rec)
+}
+
+priv layer RecordingProcess(move rec: std.sync.Shared<std.sync.Mutex<RecordedProcess>>): std.sys.Process {
+    defer release_recorded_process(move rec)
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(rec, { mut r => r.cmds.push(cmd.clone()) })
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "Browser.System selects open on macOS and xdg-open on Linux and refuses SSH or headless Linux" {
+    // Verify command construction for both macOS and Linux directly.
+    let url = "https://auth.example.test/authorize?state=abc&scope=a%20b"
+    let mac_cmd = browser_command_for(.MacOs, url)
+    assert mac_cmd is .Some(c) && c.program == "open" && c.args == [url.clone()]
+    let linux_cmd = browser_command_for(.Linux, url)
+    assert linux_cmd is .Some(c) && c.program == "xdg-open" && c.args == [url.clone()]
+
+    // Browser.Never never opens.
+    provide { Browser.Never } {
+        assert !Browser.open(url)
+    }
+
+    // Over SSH, Browser.System opens nothing.
+    let rec1 = std.sync.Shared.new_mutex(RecordedProcess {})
+    defer std.sync.Shared.release_mutex(move rec1)
+    provide { std.sys.Env.Test, RecordingProcess(move rec1.share()), Browser.System } {
+        std.sys.Env.Test.set("SSH_CONNECTION", "1.2.3.4 1234 5.6.7.8 22")
+        std.sys.Env.Test.set("DISPLAY", ":0")
+        assert !Browser.open(url)
+    }
+    assert std.sync.Shared.with_mutex(rec1, { mut r => r.cmds.len() }) == 0u64
+
+    // With display and no SSH, Browser.System invokes the right platform command with URL as one arg.
+    let rec2 = std.sync.Shared.new_mutex(RecordedProcess {})
+    defer std.sync.Shared.release_mutex(move rec2)
+    provide { std.sys.Env.Test, RecordingProcess(move rec2.share()), Browser.System } {
+        std.sys.Env.Test.set("DISPLAY", ":0")
+        assert Browser.open(url)
+    }
+    let cmds = std.sync.Shared.with_mutex(rec2, { mut r => r.cmds.clone() })
+    assert cmds.len() == 1u64
+    assert cmds[0].args == [url.clone()]
+    if std.os.target() == .MacOs {
+        assert cmds[0].program == "open"
+    } else if std.os.target() == .Linux {
+        assert cmds[0].program == "xdg-open"
+    }
+
+    // On Linux without DISPLAY or WAYLAND_DISPLAY, opens nothing.
+    if std.os.target() == .Linux {
+        let rec3 = std.sync.Shared.new_mutex(RecordedProcess {})
+        defer std.sync.Shared.release_mutex(move rec3)
+        provide { std.sys.Env.Test, RecordingProcess(move rec3.share()), Browser.System } {
+            assert !Browser.open(url)
+        }
+        assert std.sync.Shared.with_mutex(rec3, { mut r => r.cmds.len() }) == 0u64
+    }
+}

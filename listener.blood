@@ -1,0 +1,480 @@
+/// Loopback HTTP callback listener for the OAuth 2.0 browser authorization code flow (RFC 8252).
+namespace login
+
+priv const MAX_CALLBACK_HEAD_BYTES: u64 = 16_384u64
+
+priv struct CallbackListener {
+    priv v4_raw: i32
+    priv v6_raw: i32 = -1i32
+    priv port: u16
+    priv host: RedirectHost
+    priv path: str
+    priv redirect_uri: str
+}
+
+priv fn normalize_redirect_path(path: str) -> str fails { Error } {
+    let p = if path.is_empty() { "/callback" } else { path.clone() }
+    if !p.starts_with("/") {
+        fail Error.InvalidConfig { detail: "redirect path must start with '/'" }
+    }
+    for i in 0u64..p.len() {
+        let b = p.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '?' || b == '#' {
+            fail Error.InvalidConfig { detail: "redirect path contains invalid characters" }
+        }
+    }
+    p
+}
+
+priv fn bind_v4_and_optional_v6(
+    host: RedirectHost,
+    req_port: u16,
+) -> Option<(i32, i32, u16)> needs { std.sys.Net } {
+    let tries: u64 = if req_port == 0u16 && host == .Localhost { 5u64 } else { 1u64 }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
+    for _ in 0u64..tries {
+        let v4 = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(req_port), opts) {
+            .Ok(fd) => move fd
+            .Err(_) => return .None
+        }
+        let bound_port = match try std.sys.Net.local_port(v4) {
+            .Ok(p) => p
+            .Err(_) => {
+                std.sys.Net.close(move v4) ?? ()
+                return .None
+            }
+        }
+        std.sys.Net.set_nonblocking(v4, true) ?? ()
+        if host == .Ip {
+            return .Some((std.os.into_raw(move v4), -1i32, bound_port))
+        }
+        let v6_res = try std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(bound_port), opts)
+        match move v6_res {
+            .Ok(v6) => {
+                std.sys.Net.set_nonblocking(v6, true) ?? ()
+                return .Some((std.os.into_raw(move v4), std.os.into_raw(move v6), bound_port))
+            }
+            .Err(e) => {
+                if e.kind is .Other { code } && code == std.os.EADDRINUSE {
+                    std.sys.Net.close(move v4) ?? ()
+                    // If requesting port 0, retry another ephemeral port; otherwise this port is taken.
+                    if req_port != 0u16 { return .None }
+                } else {
+                    // Host lacks IPv6 loopback (e.g. IPv4-only container); keep IPv4 listener.
+                    return .Some((std.os.into_raw(move v4), -1i32, bound_port))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn callback_bind(redirect: Redirect) -> CallbackListener needs { std.sys.Net } fails { Error } {
+    let path = normalize_redirect_path(redirect.path)?
+    let candidates: Vec<u16> = if redirect.ports.is_empty() { [0u16] } else { redirect.ports.clone() }
+    for p in candidates {
+        if bind_v4_and_optional_v6(redirect.host, p) is .Some((v4_raw, v6_raw, bound_port)) {
+            let host_str = match redirect.host {
+                .Ip => "127.0.0.1"
+                .Localhost => "localhost"
+            }
+            return CallbackListener {
+                v4_raw,
+                v6_raw,
+                port: bound_port,
+                host: redirect.host,
+                path: path.clone(),
+                redirect_uri: "http://${host_str}:${bound_port}${path}",
+            }
+        }
+    }
+    fail Error.BindFailed {
+        ports: redirect.ports.clone(),
+        detail: "all configured callback ports are in use",
+    }
+}
+
+priv fn callback_close(move l: CallbackListener) needs { std.sys.Net } {
+    let CallbackListener { v4_raw, v6_raw, .. } = move l
+    if v4_raw >= 0i32 {
+        std.sys.Net.close(std.os.from_raw(v4_raw)) ?? ()
+    }
+    if v6_raw >= 0i32 {
+        std.sys.Net.close(std.os.from_raw(v6_raw)) ?? ()
+    }
+}
+
+priv fn html_escape(text: str) -> str {
+    let clean = sanitize_text(text)
+    let out = std.bytes.Bytes.with_capacity(clean.len())
+    for i in 0u64..clean.len() {
+        let b = clean.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn callback_html_response(status: u16, app_name: str, title: str, message: str) -> str {
+    let display_app = if app_name.is_empty() { "this application" } else { app_name }
+    let esc_app = html_escape(display_app)
+    let esc_title = html_escape(title)
+    let esc_msg = html_escape(message)
+    let body = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>${esc_app} - ${esc_title}</title></head><body><h1>${esc_title}</h1><p>${esc_msg}</p><p>${esc_app}</p></body></html>"
+    let reason = http.reason(status)
+    let reason_str = if reason.is_empty() { "Error" } else { reason }
+    "HTTP/1.1 ${status} ${reason_str}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn is_valid_listener_host(host_header: str, expected_host: RedirectHost, port: u16) -> bool {
+    let ip_host = "127.0.0.1:$port"
+    if std.text.eq_ignore_ascii_case(host_header, ip_host) {
+        return true
+    }
+    match expected_host {
+        .Ip => false
+        .Localhost =>
+            std.text.eq_ignore_ascii_case(host_header, "localhost:$port")
+                || std.text.eq_ignore_ascii_case(host_header, "[::1]:$port")
+    }
+}
+
+priv fn decode_query_param(query: str, wanted: str) -> Option<str> {
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let .Ok(pair) = (try part.split_once("=")) else { continue }
+        let k = ""
+        std.enc.push_percent_decode_form_lossy(mut k, pair.before)
+        if k == wanted {
+            let v = ""
+            std.enc.push_percent_decode_form_lossy(mut v, pair.after)
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Validates callback query parameters once method, path, and host have been verified.
+/// Returns `.None` when `state` is missing or mismatched (must not end the wait).
+priv fn evaluate_callback_query(
+    query: str,
+    expected_state: str,
+    expected_issuer: str,
+) -> Option<Result<Secret, Error>> {
+    let .Some(got_state) = decode_query_param(query, "state") else {
+        return .None
+    }
+    if got_state.is_empty() || !std.crypto.ct_eq(got_state, expected_state) {
+        return .None
+    }
+    // RFC 9207: when both provider issuer and callback iss are present, they must be equal.
+    if !expected_issuer.is_empty() {
+        if decode_query_param(query, "iss") is .Some(got_iss) && got_iss != expected_issuer {
+            return .Some(.Err(Error.Protocol { detail: "callback issuer mismatch" }))
+        }
+    }
+    if decode_query_param(query, "error") is .Some(raw_err) && !raw_err.is_empty() {
+        let code = sanitize_text(raw_err)
+        let desc = sanitize_text(decode_query_param(query, "error_description") ?? "")
+        let err = if code == "access_denied" {
+            Error.Denied { code, description: desc }
+        } else {
+            Error.OAuth { code, description: desc, status: 0u16 }
+        }
+        return .Some(.Err(err))
+    }
+    let .Some(code) = decode_query_param(query, "code") else {
+        return .Some(.Err(Error.Protocol { detail: "callback missing authorization code" }))
+    }
+    if code.is_empty() {
+        return .Some(.Err(Error.Protocol { detail: "callback returned empty authorization code" }))
+    }
+    .Some(.Ok(Secret.new(code)))
+}
+
+priv struct CallbackDecision {
+    priv response: str
+    priv outcome: Option<Result<Secret, Error>> = .None
+}
+
+priv struct CallbackExpect {
+    priv host: RedirectHost
+    priv port: u16
+    priv path: str
+    priv state: str
+    priv issuer: str
+    priv app_name: str
+}
+
+priv fn evaluate_callback_request(
+    head: str,
+    oversized: bool,
+    expect: CallbackExpect,
+) -> CallbackDecision {
+    let app_name = expect.app_name
+    if oversized {
+        return CallbackDecision {
+            response: callback_html_response(431u16, app_name, "Request too large", "This request exceeded the callback size limit."),
+        }
+    }
+    let lines = head.split("\r\n")
+    if lines.is_empty() {
+        return CallbackDecision {
+            response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP request."),
+        }
+    }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() != 3u64 || !req_parts[2].starts_with("HTTP/1.") {
+        return CallbackDecision {
+            response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP request line."),
+        }
+    }
+    let method = req_parts[0]
+    let target = req_parts[1]
+    // Require exactly one Host header matching the listener's own address and port.
+    let host_count: u64 = 0u64
+    let host_val = ""
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { break }
+        let .Ok(kv) = (try line.split_once(":")) else {
+            return CallbackDecision {
+                response: callback_html_response(400u16, app_name, "Bad request", "Malformed HTTP header."),
+            }
+        }
+        if std.text.eq_ignore_ascii_case(kv.before.trim(), "Host") {
+            host_count += 1u64
+            host_val = kv.after.trim()
+        }
+    }
+    if host_count != 1u64 || !is_valid_listener_host(host_val, expect.host, expect.port) {
+        return CallbackDecision {
+            response: callback_html_response(400u16, app_name, "Invalid host", "The Host header does not match this sign-in listener."),
+        }
+    }
+    if method != "GET" {
+        return CallbackDecision {
+            response: callback_html_response(405u16, app_name, "Method not allowed", "Only GET requests are accepted by this sign-in listener."),
+        }
+    }
+    if target.contains("#") {
+        return CallbackDecision {
+            response: callback_html_response(400u16, app_name, "Bad request", "Unexpected fragment in callback target."),
+        }
+    }
+    let (path, query) = match try target.split_once("?") {
+        .Ok(p) => (p.before.clone(), p.after.clone())
+        .Err(_) => (target.clone(), "")
+    }
+    if path != expect.path {
+        return CallbackDecision {
+            response: callback_html_response(404u16, app_name, "Not found", "This path is not the sign-in callback."),
+        }
+    }
+    match evaluate_callback_query(query, expect.state, expect.issuer) {
+        .None => CallbackDecision {
+            response: callback_html_response(400u16, app_name, "Invalid sign-in state", "This callback does not match the active sign-in session."),
+        }
+        .Some(.Ok(code)) => CallbackDecision {
+            response: callback_html_response(200u16, app_name, "Sign-in complete", "You may close this tab and return to your terminal."),
+            outcome: .Some(.Ok(code)),
+        }
+        .Some(.Err(err)) => {
+            let page_msg = match err {
+                .Denied { .. } => "Authorization was denied. You may close this tab and return to your terminal."
+                .OAuth { code, .. } => "Sign-in failed (${code}). You may close this tab and return to your terminal."
+                _ => "Sign-in could not be completed. You may close this tab and return to your terminal."
+            }
+            CallbackDecision {
+                response: callback_html_response(400u16, app_name, "Sign-in failed", page_msg),
+                outcome: .Some(.Err(err)),
+            }
+        }
+    }
+}
+
+priv fn cb_slot_close(move slot: std.sync.IoSlot) needs { std.sys.Poll } {
+    std.sync.IoSlot.close(move slot) ?? ()
+}
+
+priv fn cb_ready(fd: std.os.Fd, want: std.sys.InterestFlag, deadline_ns: u64) -> bool needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    defer cb_slot_close(move slot)
+    try {
+        let src = slot.io(fd.borrow(), std.sys.Interest.of(want))?
+        std.sync.wait_any(mut slot, [src], .Some(deadline_ns))? is .Some
+    } catch {
+        std.sys.IoError { .. } | std.tasks.Cancelled {} => false
+    }
+}
+
+priv fn cb_send_all(conn: std.os.Fd, text: str, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(text)
+    let at: u64 = 0u64
+    while at < tx.len() {
+        if !cb_ready(conn, .Writable, deadline_ns) { return }
+        let n = std.sys.Net.send_from(conn, tx, at) ?? return
+        if n == 0u64 { return }
+        at += n
+    }
+}
+
+priv fn cb_serve_conn(
+    raw_conn: i32,
+    expect: CallbackExpect,
+    deadline_ns: u64,
+    done_ch: std.sync.Channel<Result<Secret, Error>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let conn = std.os.from_raw(raw_conn)
+    defer { std.sys.Net.close(move conn) ?? () }
+    std.sys.Net.set_nonblocking(conn, true) ?? ()
+    let buf = std.bytes.Bytes.new()
+    let oversized = false
+    let got_head = false
+    loop {
+        let end_at = std.bytes.find(buf, 0u64, buf.len(), b"\r\n\r\n")
+        if end_at < buf.len() {
+            if end_at + 4u64 > MAX_CALLBACK_HEAD_BYTES {
+                oversized = true
+            }
+            got_head = true
+            break
+        }
+        if buf.len() > MAX_CALLBACK_HEAD_BYTES {
+            oversized = true
+            got_head = true
+            break
+        }
+        if !cb_ready(conn, .Readable, deadline_ns) {
+            return
+        }
+        let ask = std.num.min<u64>(4096u64, MAX_CALLBACK_HEAD_BYTES + 1u64 - buf.len())
+        let n = std.sys.Net.recv_upto(conn, mut buf, ask) ?? return
+        if n == 0u64 {
+            return
+        }
+    }
+    if !got_head { return }
+    let head = if oversized { "" } else { std.text.from_utf8_lossy(buf.view_of()) }
+    let decision = evaluate_callback_request(head, oversized, expect)
+    let write_limit = std.num.min<u64>(deadline_ns, std.sync.wait_clock_ns() + 2_000_000_000u64)
+    cb_send_all(conn, decision.response, write_limit)
+    if move decision.outcome is .Some(res) {
+        let _ = done_ch.try_send(move res)
+    }
+}
+
+priv fn accept_ready_fds(raw_listener: i32) -> Vec<i32> needs { std.sys.Net } {
+    let fds: Vec<i32> = []
+    let lfd = std.os.from_raw(raw_listener)
+    defer { let _ = std.os.into_raw(move lfd) }
+    loop {
+        let .Ok(conn) = (try std.sys.Net.accept_nonblocking(lfd)) else { break }
+        fds.push(std.os.into_raw(move conn))
+    }
+    fds
+}
+
+/// Waits for a valid callback on `l` or an external wake on `external_wake`, using `IoSlot` readiness without polling.
+priv fn callback_wait(
+    l: CallbackListener,
+    expected_state: str,
+    expected_issuer: str,
+    app_name: str,
+    timeout_ms: u64,
+    external_wake: std.sync.Channel<Result<Secret, Error>>,
+) -> Secret needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Error } {
+    let wait_ms = if timeout_ms > 0u64 { timeout_ms } else { 300_000u64 }
+    let deadline_ns = std.sync.wait_clock_ns() + wait_ms * 1_000_000u64
+    let done_ch = std.sync.Channel.unbounded<Result<Secret, Error>>()
+    defer std.sync.Channel.release(move done_ch)
+
+    let v4_fd = std.os.from_raw(l.v4_raw)
+    defer { let _ = std.os.into_raw(move v4_fd) }
+
+    let expect = CallbackExpect {
+        host: l.host,
+        port: l.port,
+        path: l.path.clone(),
+        state: expected_state.clone(),
+        issuer: expected_issuer.clone(),
+        app_name: app_name.clone(),
+    }
+    let outcome: Result<Secret, Error> = std.sync.Channel.with_receiver(done_ch, { done_rx =>
+        std.sync.Channel.with_receiver(external_wake, { ext_rx =>
+            scope {
+                let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                defer {
+                    workers.drain_with { move t => std.tasks.Task.cancel(move t) }
+                }
+                let slot = std.sync.IoSlot.new()
+                defer cb_slot_close(move slot)
+                let v4_src = match try slot.io(v4_fd.borrow(), std.sys.Interest.of(.Readable)) {
+                    .Ok(s) => s
+                    .Err(_) => return Result<Secret, Error>.Err(Error.Protocol { detail: "failed to poll callback listener" })
+                }
+                let v6_src_opt: Option<std.sync.WaitSource> = if l.v6_raw >= 0i32 {
+                    let v6_fd = std.os.from_raw(l.v6_raw)
+                    defer { let _ = std.os.into_raw(move v6_fd) }
+                    (try slot.io(v6_fd.borrow(), std.sys.Interest.of(.Readable))).ok()
+                } else {
+                    .None
+                }
+                let done_src = slot.chan(done_rx)
+                let ext_src = slot.chan(ext_rx)
+                let sources: Vec<std.sync.WaitSource> = [v4_src, done_src.source(), ext_src.source()]
+                if v6_src_opt is .Some(s6) {
+                    sources.push(s6)
+                }
+                let final_res: Result<Secret, Error> = loop {
+                    if slot.chan_recv(done_src) is .Ok(r) {
+                        break move r
+                    }
+                    if slot.chan_recv(ext_src) is .Ok(r) {
+                        break move r
+                    }
+                    let waited = try {
+                        std.sync.wait_any(mut slot, sources.view_of(), .Some(deadline_ns))?
+                    } catch {
+                        std.tasks.Cancelled {} => break Result<Secret, Error>.Err(Error.Cancelled)
+                        std.sys.IoError { .. } => break Result<Secret, Error>.Err(Error.Protocol { detail: "callback poll failed" })
+                    }
+                    let .Some(idx) = waited else {
+                        break Result<Secret, Error>.Err(Error.TimedOut { detail: "timed out waiting for browser callback" })
+                    }
+                    let listen_raw = if idx == 0u32 {
+                        l.v4_raw
+                    } else if idx == 3u32 && l.v6_raw >= 0i32 {
+                        l.v6_raw
+                    } else {
+                        -1i32
+                    }
+                    if listen_raw >= 0i32 {
+                        for conn_raw in accept_ready_fds(listen_raw) {
+                            let c = conn_raw
+                            workers.push_linear(fork {
+                                cb_serve_conn(c, expect, deadline_ns, done_ch)
+                            })
+                        }
+                    }
+                }
+                let _ = slot.remove_chan(move done_src)
+                let _ = slot.remove_chan(move ext_src)
+                final_res
+            }
+        })
+    })
+    outcome?
+}
