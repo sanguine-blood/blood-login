@@ -156,7 +156,7 @@ priv fn parse_discovery_doc(expected_issuer: str, body: str) -> Discovery fails 
         fail Error.Protocol { detail: "discovery document missing authorization_endpoint" }
     }
     let iss_supported = match json_obj_get(ks, vs, "authorization_response_iss_parameter_supported") {
-        .None | .Some(.Null) => false
+        .None => false
         .Some(.Bool { value }) => value
         _ => fail Error.Protocol { detail: "discovery authorization_response_iss_parameter_supported must be a boolean" }
     }

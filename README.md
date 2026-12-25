@@ -141,7 +141,7 @@ Programs that restrict file tools from reading credential files should exclude `
 
 ## Security and limits
 
-- `Secret` prints `<secret>` in `Show` and compares bytes in constant time. Tokens, authorization codes, PKCE verifiers, and client secrets never appear in `Show`, errors, prompts, or listener HTML pages, even if a server echoes them back in an error body.
+- `Secret` prints `<secret>` in `Show` and compares bytes in constant time. Tokens, authorization codes, PKCE verifiers, device codes, and client secrets never appear in `Show`, errors, prompts, or listener HTML pages, even if a server echoes them back in an error body.
 - Every URL in `Provider` and `discover` must use `https`, except `http` on loopback (`127.0.0.0/8`, `localhost`, `::1`) for local tests. Fragments (`#...`) are rejected.
 - Only a `GET` request to the exact redirect path with a single matching `Host` header, size at most 16 KiB (including any declared `Content-Length`, with no `Transfer-Encoding`), and the matching `state` can end the browser callback wait; everything else gets an escaped HTML error page with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy: default-src 'none'`, and changes nothing.
 - `login.logout` removes the local record unconditionally even when remote revocation fails or the caller's scope is cancelled, then reports `Error.Cancelled` or `Error.RevokeFailed`.

@@ -2,7 +2,7 @@
 namespace login
 
 /// Options for the browser authorization code flow (`browser` and `Attempt.start`).
-@derive(std.Eq, std.Show)
+@derive(std.Eq)
 pub struct BrowserOptions {
     /// Maximum time to wait for the browser callback (default: 5 minutes).
     pub timeout_ms: u64 = 300_000u64
@@ -10,6 +10,18 @@ pub struct BrowserOptions {
     pub token_timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS
     /// Application name shown on the loopback listener's HTML pages.
     pub app_name: str = ""
+}
+
+impl std.Show for BrowserOptions {
+    fn show(o: BrowserOptions, mut s: str) {
+        s.push("BrowserOptions { timeout_ms: ")
+        s.push(std.text.show(o.timeout_ms))
+        s.push(", token_timeout_ms: ")
+        s.push(std.text.show(o.token_timeout_ms))
+        s.push(", app_name: ")
+        s.push(sanitize_text(o.app_name))
+        s.push(" }")
+    }
 }
 
 /// User-facing instruction emitted through `Prompt.show`. Contains no secrets.
@@ -198,7 +210,7 @@ priv fn attempt_finish(
     a: Attempt,
     move code_res: Result<Secret, Error>,
     wake_waiter: bool,
-) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
+) -> Token needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let should_run = a.shared.with { mut st =>
         if st.outcome is .Some(_) || st.exchanging {
             false
@@ -212,14 +224,25 @@ priv fn attempt_finish(
             // Wake any concurrent `wait()` only AFTER claiming exchange ownership so a cancelled `wait()` cannot race and poison this exchange.
             let _ = a.wake.try_send(code_res.clone())
         }
-        let final_res: Result<Token, Error> = match move code_res {
-            .Ok(code) => try exchange_code(a.provider, code, a.listener.redirect_uri, a.pkce.verifier, a.options.token_timeout_ms)
-            .Err(err) => .Err(err)
+        // Shield the single-use code exchange (bounded by `token_timeout_ms`) so cancelling one waiter does not poison concurrent or subsequent uncancelled `redeem`/`wait` calls.
+        let final_res: Result<Token, Error> = .Err(.Cancelled)
+        {
+            defer {
+                scope {
+                    final_res = match move code_res {
+                        .Ok(code) => try exchange_code(a.provider, code, a.listener.redirect_uri, a.pkce.verifier, a.options.token_timeout_ms)
+                        .Err(err) => .Err(err)
+                    }
+                }
+            }
         }
         a.shared.with { mut st =>
             st.outcome = .Some(final_res.clone())
         }
         a.finished.notify_all()
+        if std.tasks.scope_cancelled() {
+            fail Error.Cancelled
+        }
         return final_res?
     }
     // Wait for the winner's exchange to finish.
@@ -262,7 +285,7 @@ pub fn Attempt.wait(a: Attempt) -> Token needs { http.Client, std.sys.Net, std.s
 }
 
 /// Accepts a callback URL copied from a browser's address bar, validates it with the same checks as the listener, ends any concurrent `wait`, and exchanges the code for a `Token`.
-pub fn Attempt.redeem(a: Attempt, callback_url: str) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
+pub fn Attempt.redeem(a: Attempt, callback_url: str) -> Token needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let trimmed = callback_url.trim()
     if trimmed.is_empty() {
         fail Error.Protocol { detail: "callback URL must not be empty" }

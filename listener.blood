@@ -190,13 +190,9 @@ priv fn cb_worker_loop(
     deadline_ns: u64,
     done_ch: std.sync.Channel<Result<Secret, Error>>,
     active_conns: std.sync.Atomic<u64>,
-    idle_workers: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Poll } {
     loop {
-        let _ = idle_workers.fetch_add(1u64, .AcqRel)
-        let next = try conn_ch.recv()
-        let _ = idle_workers.fetch_sub(1u64, .AcqRel)
-        let .Ok(raw_conn) = next else { break }
+        let .Ok(raw_conn) = (try conn_ch.recv()) else { break }
         cb_serve_conn(raw_conn, expect, deadline_ns, done_ch, active_conns)
     }
 }
@@ -252,7 +248,6 @@ priv fn cb_poll_loop(
     let v4_fd = std.os.from_raw(l.v4_raw)
     defer { let _ = std.os.into_raw(move v4_fd) }
     let active_conns = std.sync.Atomic.new(0u64)
-    let idle_workers = std.sync.Atomic.new(0u64)
     let conn_ch = std.sync.Channel.new<i32>(MAX_CALLBACK_CONNS)
     defer std.sync.Channel.release(move conn_ch)
     scope {
@@ -291,12 +286,11 @@ priv fn cb_poll_loop(
             }
             let listen_raw = cb_ready_listener_raw(l, idx)
             if listen_raw < 0i32 { continue }
-            let queued = cb_accept_bounded(listen_raw, conn_ch, active_conns)
-            let need = if queued > idle_workers.load(.Acquire) { queued - idle_workers.load(.Acquire) } else { 0u64 }
-            for _ in 0u64..need {
-                if workers.len() >= MAX_CALLBACK_CONNS { break }
+            let _ = cb_accept_bounded(listen_raw, conn_ch, active_conns)
+            let target = std.num.min<u64>(MAX_CALLBACK_CONNS, active_conns.load(.Acquire))
+            while workers.len() < target {
                 workers.push_linear(fork {
-                    cb_worker_loop(conn_ch, expect, deadline_ns, done_ch, active_conns, idle_workers)
+                    cb_worker_loop(conn_ch, expect, deadline_ns, done_ch, active_conns)
                 })
             }
         }

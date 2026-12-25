@@ -1,0 +1,383 @@
+/// Tests for longest-first/duplicate-key/short-secret redaction, raw error-code classification, listener pool scaling, refresh flight/CAS atomicity, live-clock device polling, bounded shielded locks, and strict null/type validation.
+namespace login
+
+test "redaction handles prefix-overlapping secrets, duplicate callback codes, duplicate JSON keys, all four fields, and short embedded secrets" {
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+
+    // 1. Prefix-overlapping secrets must redact the full longer secret (longest-first).
+    let r_pref = try parse_token_response(
+        400u16,
+        "{\"access_token\":\"sk_live_1234\",\"refresh_token\":\"sk_live_1234_SECRET_RT_TAIL\",\"error\":\"invalid_request\",\"error_description\":\"bad sk_live_1234_SECRET_RT_TAIL\"}",
+        now,
+        [],
+    )
+    assert r_pref is .Err(e) && !std.text.show(e).contains("SECRET_RT_TAIL")
+    let tok_pref = Token {
+        access: Secret.new("sk_live_1234"),
+        refresh: .Some(Secret.new("sk_live_1234_SECRET_RT_TAIL")),
+        scopes: ["read", "sk_live_1234_SECRET_RT_TAIL"],
+    }
+    assert !std.text.show(tok_pref).contains("SECRET_RT_TAIL")
+
+    // 2. Duplicate callback code query param must still be redacted from HTML page and error.
+    let expect = CallbackExpect { host: .Ip, port: 9999u16, path: "/cb", state: "S1", issuer: "", app_name: "App" }
+    let d_dup = evaluate_callback_request(
+        "GET /cb?state=S1&code=&code=LEAKED_CB_CODE_777&error=LEAKED_CB_CODE_777&error_description=saw+LEAKED_CB_CODE_777 HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        false,
+        expect,
+    )
+    assert !d_dup.response.contains("LEAKED_CB_CODE_777")
+    assert d_dup.outcome is .Some(.Err(e)) && !std.text.show(e).contains("LEAKED_CB_CODE_777")
+
+    // 3. Duplicate JSON secret keys and cross-parser secret fields (access_token in device error, device_code in token error).
+    let d_jdup = try parse_token_response(
+        400u16,
+        "{\"access_token\":\"\",\"access_token\":\"LEAKED_JSON_888\",\"device_code\":\"LEAKED_DC_999\",\"error\":\"invalid_request\",\"error_description\":\"saw LEAKED_JSON_888 and LEAKED_DC_999\"}",
+        now,
+        [],
+    )
+    assert d_jdup is .Err(e) && !std.text.show(e).contains("LEAKED_JSON_888") && !std.text.show(e).contains("LEAKED_DC_999")
+    let d_dev_acc = try parse_device_auth_response(
+        400u16,
+        "{\"access_token\":\"LEAKED_DEV_ACC\",\"error\":\"invalid_request\",\"error_description\":\"saw LEAKED_DEV_ACC\"}",
+        [],
+    )
+    assert d_dev_acc is .Err(e) && !std.text.show(e).contains("LEAKED_DEV_ACC")
+
+    // 4. Short (< 4 byte) secrets embedded inside alphanumeric text (raw, form-encoded, component-encoded) are unconditionally redacted.
+    assert !redact_text("xabcy", ["abc"]).contains("abc")
+    assert !redact_text("x%2Fy", ["/"]).contains("%2F")
+    assert !redact_text("x%2fy", ["/"]).contains("%2f")
+    assert !redact_text("xab", ["a"]).contains("a")
+}
+
+test "raw OAuth error codes drive protocol classification even when a secret is a substring of the error code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+
+        // 1. Refresh error "invalid_grant" with access_token="grant" still classifies as Error.LoginNeeded and redacts "grant".
+        with_scripted_server([
+            json_reply(400u16, "{\"access_token\":\"grant\",\"error\":\"invalid_grant\",\"error_description\":\"expired\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                let r1 = try token(prov, "a")
+                assert r1 is .Err(.LoginNeeded { account: "a", reason }) && !reason.contains("grant")
+                // Refresh token was marked dead so 2nd call hits cache without another request.
+                let r2 = try token(prov, "a")
+                assert r2 is .Err(.LoginNeeded { account: "a", .. }) && srv.request_count() == 1u64
+            }
+        }?
+
+        // 2. Callback with code="access" and error="access_denied" still classifies as Error.Denied and redacts "access".
+        let expect = CallbackExpect { host: .Ip, port: 9999u16, path: "/cb", state: "S1", issuer: "", app_name: "App" }
+        let dec = evaluate_callback_request(
+            "GET /cb?state=S1&code=access&error=access_denied&error_description=user+denied HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+            false,
+            expect,
+        )
+        assert dec.outcome is .Some(.Err(.Denied { code, .. })) && !code.contains("access")
+
+        // 3. Device flow with device_code="slow" and error="slow_down" still applies +5s backoff instead of aborting.
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"slow\",\"user_code\":\"U1\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":60,\"interval\":5}"),
+            json_reply(400u16, "{\"error\":\"slow_down\"}"),
+            json_reply(200u16, "{\"access_token\":\"ok-after-slow\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let tok = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                device(prov)?
+            }
+            assert tok.access.reveal() == "ok-after-slow"
+        }?
+    }
+}
+
+test "callback listener serves valid callback promptly behind 24 silent connections without starvation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = callback_bind(Redirect { host: .Ip, ports: [], path: "/cb" })?
+        let port = l.port
+        let wake = std.sync.Channel.unbounded<Result<Secret, Error>>()
+        defer std.sync.Channel.release(move wake)
+        defer callback_close(move l)
+
+        scope {
+            let waiter = fork { callback_wait(l, "st-24", "", "App", 3_000u64, wake)? }
+            let silents = Vec.new_linear<std.os.Fd>()
+            defer { silents.drain_with { move fd => srv_fd_close(move fd) } }
+            for _ in 0u64..24u64 {
+                if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(c) {
+                    silents.push_linear(move c)
+                }
+            }
+            let resp_res = try send_raw_http(port, "GET /cb?state=st-24&code=fast-behind-24 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+            let got = std.tasks.Task.join(move waiter)?
+            assert resp_res is .Ok(resp) && resp.starts_with("HTTP/1.1 200")
+            assert got.reveal() == "fast-behind-24"
+        }
+    }
+}
+
+test "proactive followers accept short-lived refresh once, and renew follower never accepts CAS-lost refused token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+
+        // 1. Four concurrent proactive token() callers when server returns expires_in=30 (< 60s leeway) make only 1 POST.
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"short-30\",\"refresh_token\":\"rt-2\",\"expires_in\":30}" },
+            json_reply(200u16, "{\"access_token\":\"extra-bad\",\"refresh_token\":\"rt-3\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("p", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                scope {
+                    let tasks = Vec.new_linear<std.tasks.Task<Result<Token, Error>, std.tasks.NoError>>()
+                    for _ in 0u64..4u64 {
+                        tasks.push_linear(fork { try token(prov, "p") })
+                    }
+                    assert srv.wait_requests(1u64)
+                    srv.release()
+                    tasks.drain_with { move t =>
+                        assert std.tasks.Task.join_ok(move t) is .Ok(tok) && tok.access.reveal() == "short-30"
+                    }
+                }
+                assert srv.request_count() == 1u64
+            }
+        }?
+
+        // 2. renew(..., refused="tok-v2") joining an in-flight refresh of tok-v1 whose CAS loses to Store.save("tok-v2") must NOT return "tok-v2".
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"stale-from-v1\",\"refresh_token\":\"rt-stale\",\"expires_in\":3600}" },
+            json_reply(200u16, "{\"access_token\":\"fresh-from-v2\",\"refresh_token\":\"rt-3\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("acct", Token { access: Secret.new("tok-v1"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                let entered_ch = std.sync.Channel.new<()>(4u64)
+                defer std.sync.Channel.release(move entered_ch)
+                let joined_ch = std.sync.Channel.new<()>(4u64)
+                defer std.sync.Channel.release(move joined_ch)
+                provide { SignalLockStore(move entered_ch.sink(), move joined_ch.sink()) } {
+                    scope {
+                        let t1 = fork { try token(prov, "acct") }
+                        assert srv.wait_requests(1u64)
+                        // Concurrent sign-in saves tok-v2 while tok-v1's HTTP refresh is in flight.
+                        let saved_ok = (try Store.save("acct", Token { access: Secret.new("tok-v2"), refresh: .Some(Secret.new("rt-2")), expires: .Some(future) })) is .Ok(_)
+                        // Task 2 calls renew(..., refused="tok-v2") and coalesces onto Task 1's flight.
+                        let t2 = fork { try renew(prov, "acct", Secret.new("tok-v2")) }
+                        assert (try joined_ch.recv()) is .Ok(_)
+                        srv.release()
+                        let r1 = std.tasks.Task.join_ok(move t1)
+                        let r2 = std.tasks.Task.join_ok(move t2)
+                        assert saved_ok
+                        assert r1 is .Ok(a) && a.access.reveal() == "tok-v2"
+                        assert r2 is .Ok(b) && b.access.reveal() == "fresh-from-v2"
+                    }
+                }
+                assert srv.request_count() == 2u64
+            }
+        }?
+    }
+}
+
+test "device flow polls on live clock and non-divisor deadlines, fails immediately on oversized body, and rejects Bidi in URLs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        // 1. Non-divisor expires_in=12, interval=5 polls at t=5, t=10, and t=12 before expiring.
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"dc1\",\"user_code\":\"U1\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":12,\"interval\":5}"),
+            json_reply(400u16, "{\"error\":\"authorization_pending\"}"),
+            json_reply(400u16, "{\"error\":\"authorization_pending\"}"),
+            json_reply(200u16, "{\"access_token\":\"on-t12\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let tok = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                device(prov)?
+            }
+            assert tok.access.reveal() == "on-t12" && srv.request_count() == 4u64
+        }?
+
+        // 2. Live clock with expires_in=2, interval=1 performs both polls and succeeds on poll #2.
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"dc2\",\"user_code\":\"U2\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":2,\"interval\":1}"),
+            json_reply(400u16, "{\"error\":\"authorization_pending\"}"),
+            json_reply(200u16, "{\"access_token\":\"live-poll-2\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let tok = provide { RecordingPrompt(move log.share()) } {
+                device(prov)?
+            }
+            assert tok.access.reveal() == "live-poll-2" && srv.request_count() == 3u64
+        }?
+
+        // 3. Oversized (> 1 MiB) device poll response fails immediately without backing off.
+        let big = std.bytes.Bytes.with_capacity(MAX_ENDPOINT_RESPONSE_BYTES + 256u64)
+        big.push_str("{\"access_token\":\"")
+        for _ in 0u64..(MAX_ENDPOINT_RESPONSE_BYTES + 64u64) { big.push_byte('a') }
+        big.push_str("\"}")
+        let big_str = big.to_str()?
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"dc3\",\"user_code\":\"U3\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":300,\"interval\":5}"),
+            json_reply(200u16, big_str),
+            json_reply(200u16, "{\"access_token\":\"never\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let res = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                try device(prov)
+            }
+            assert res is .Err(.Http { .. }) && srv.request_count() == 2u64
+        }?
+
+        // 4. Bidi / C1 control characters in device verification_uri* fragments are rejected; BrowserOptions/AuthorizedConfig Show sanitizes controls.
+        let bidi_dev = try parse_device_auth_response(
+            200u16,
+            "{\"device_code\":\"dc4\",\"user_code\":\"U4\",\"verification_uri\":\"https://a.test/#\u{202E}spoof\",\"expires_in\":300}",
+            [],
+        )
+        assert bidi_dev is .Err(.Protocol { .. })
+        let bo = BrowserOptions { app_name: "app\u{001b}[31m\u{202E}" }
+        assert !std.text.show(bo).contains("\u{001b}") && !std.text.show(bo).contains("\u{202E}")
+    }
+}
+
+test "strict null/empty rejection, Attempt exchange shielding, bounded logout lock, and Authorized same-origin discovery" {
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+
+    // 1. Explicit null or wrong-typed fields in token response, discovery, store, and Authorized.
+    for bad_tok in [
+        "{\"access_token\":\"tok-1\",\"token_type\":null}",
+        "{\"access_token\":\"tok-1\",\"scope\":null}",
+        "{\"access_token\":\"tok-1\",\"scope\":[\"read\"]}",
+        "{\"access_token\":\"tok-1\",\"refresh_token\":null}",
+        "{\"access_token\":\"tok-1\",\"id_token\":null}",
+        "{\"access_token\":\"tok-1\",\"id_token\":123}",
+    ] {
+        assert (try parse_token_response(200u16, bad_tok, now, [])) is .Err(.Protocol { .. })
+    }
+    assert (try parse_discovery_doc("https://a.test", "{\"issuer\":\"https://a.test\",\"authorization_endpoint\":\"https://a.test/a\",\"token_endpoint\":\"https://a.test/t\",\"authorization_response_iss_parameter_supported\":null}")) is .Err(.Protocol { .. })
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-r2-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for (fname, raw) in [
+            ("null_rt.json", "{\"login\":1,\"accounts\":{\"a\":{\"access_token\":\"tok-1\",\"refresh_token\":null}}}"),
+            ("null_tt.json", "{\"login\":1,\"accounts\":{\"a\":{\"access_token\":\"tok-1\",\"token_type\":null}}}"),
+            ("empty_tt.json", "{\"login\":1,\"accounts\":{\"a\":{\"access_token\":\"tok-1\",\"token_type\":\"\"}}}"),
+            ("null_sc.json", "{\"login\":1,\"accounts\":{\"a\":{\"access_token\":\"tok-1\",\"scope\":null}}}"),
+        ] {
+            let p = tmp.join(fname)?
+            std.sys.write_text(p, raw)?
+            provide { FileStore(p) } {
+                assert (try Store.load("a")) is .Err(.Store { .. })
+            }
+        }
+
+        // Empty in-memory Token.kind rejected by Authorized.
+        with_scripted_server([json_reply(200u16, "{}")]) { api_srv =>
+            let prov = Provider { token_url: api_srv.url("/token"), client_id: "c1" }
+            let orig = Origin.parse(api_srv.url(""))?
+            provide { MemoryStore() } {
+                Store.save("emptykind", Token { access: Secret.new("tok-1"), kind: "" })?
+                provide { Authorized(AuthorizedConfig { provider: prov, account: "emptykind", origins: [orig] }) } {
+                    assert (try http.Client.get(api_srv.url("/x"))) is .Err(.Request { .. })
+                }
+            }
+            assert api_srv.request_count() == 0u64
+        }?
+
+        // 2. Authorized skips same-origin RFC 8414 / OIDC discovery endpoints.
+        with_scripted_server([
+            json_reply(200u16, "{\"issuer\":\"__ISSUER__\",\"authorization_endpoint\":\"https://a.test/a\",\"token_endpoint\":\"https://a.test/t\"}"),
+            json_reply(200u16, "{\"issuer\":\"__ISSUER__\",\"authorization_endpoint\":\"https://a.test/a\",\"token_endpoint\":\"https://a.test/t\"}"),
+        ]) { srv =>
+            let issuer = srv.url("")
+            srv.state.with { mut st =>
+                for i in 0u64..st.replies.len() {
+                    if st.replies[i] is .Response { status, headers, body } {
+                        st.replies[i] = .Response { status, headers: headers.clone(), body: body.replace("__ISSUER__", issuer) }
+                    }
+                }
+            }
+            let prov = Provider { token_url: srv.url("/oauth/token"), issuer: issuer.clone(), client_id: "c1" }
+            let orig = Origin.parse(issuer)?
+            let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+            provide { MemoryStore(), Authorized(AuthorizedConfig { provider: prov, account: "acct", origins: [orig] }) } {
+                // Works with no stored token.
+                let d1 = discover(issuer)?
+                assert d1.token_url == "https://a.test/t"
+                // Does not attach Bearer token even when a token IS stored.
+                Store.save("acct", Token { access: Secret.new("must-not-leak-disc"), expires: .Some(future) })?
+                let d2 = discover(issuer)?
+                assert d2.token_url == "https://a.test/t"
+            }
+            assert srv.requests()[1].header("Authorization") is .None
+        }?
+
+        // 3. Cancelling Attempt.wait during exchange_code does not poison concurrent uncancelled Attempt.redeem.
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"shielded-code-tok\",\"token_type\":\"Bearer\"}" },
+        ]) { srv =>
+            let prov = Provider { authorize_url: srv.url("/auth"), token_url: srv.url("/token"), client_id: "c1", redirect: Redirect { host: .Ip, ports: [], path: "/cb" } }
+            let a = Attempt.start(prov, BrowserOptions { timeout_ms: 5_000u64 })?
+            defer Attempt.close(move a)
+            let st = parse_query_val(a.url(), "state") ?? ""
+            let port = a.port()
+            let uri = a.redirect_uri()
+            let r_redeem: Result<Token, Error> = scope {
+                let wait_cancel = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move wait_cancel)
+                let w_task = fork {
+                    let _ = try {
+                        with_timeout(std.time.millis(100)) {
+                            let _ = try a.wait()
+                            false
+                        }
+                    } catch {
+                        std.tasks.Timeout {} => true
+                    }
+                    wait_cancel.notify_all()
+                }
+                let _ = try send_raw_http(port, "GET /cb?state=${st}&code=real-code HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+                assert srv.wait_requests(1u64)
+                let _ = wait_cancel.wait_cancel(.Some(5_000_000_000u64))
+                srv.release()
+                std.tasks.Task.join_ok(move w_task)
+                try a.redeem("${uri}?state=${st}&code=real-code")
+            }
+            assert r_redeem is .Ok(tok) && tok.access.reveal() == "shielded-code-tok"
+        }?
+
+        // 4. Cancelled logout when FileStore <path>.lock is held returns promptly instead of hanging forever.
+        let lock_store = tmp.join("locked-logout.json")?
+        provide { FileStore(lock_store) } {
+            Store.save("x", Token { access: Secret.new("acc") })?
+            let hold_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${lock_store}.lock"), .ReadWriteCreateNoFollow, 0o600u32)?
+            defer unlock_and_close(move hold_fd)
+            std.sys.Fs.lock(hold_fd, .Exclusive)?
+            let prov = Provider { token_url: "https://a.test/token", client_id: "c1" }
+            let t0 = std.sync.wait_clock_ns()
+            let timed_out = try {
+                with_timeout(std.time.millis(50)) {
+                    let _ = try logout(prov, "x")
+                    false
+                }
+            } catch {
+                std.tasks.Timeout {} => true
+            }
+            let elapsed_ms = (std.sync.wait_clock_ns() - t0) / 1_000_000u64
+            assert timed_out && elapsed_ms < 400u64
+        }
+    }
+}

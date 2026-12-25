@@ -31,6 +31,9 @@ priv layer SignalLockStore(
     fn refresh_finish(flight_id: u64, outcome: FlightResult) { Store.refresh_finish(flight_id, outcome) }
     fn is_refresh_dead(account: str, rt: Secret) -> Option<str> { Store.is_refresh_dead(account, rt) }
     fn mark_refresh_dead(account: str, rt: Secret, reason: str) { Store.mark_refresh_dead(account, rt, reason) }
+    fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
+        Store.mark_dead_if_unchanged(account, expected, rt, reason)?
+    }
 }
 
 priv fn run_cancellable_leader(
@@ -318,6 +321,9 @@ priv layer FailingUpdateStore(): Store needs { Store } {
     fn refresh_finish(flight_id: u64, outcome: FlightResult) { Store.refresh_finish(flight_id, outcome) }
     fn is_refresh_dead(account: str, rt: Secret) -> Option<str> { Store.is_refresh_dead(account, rt) }
     fn mark_refresh_dead(account: str, rt: Secret, reason: str) { Store.mark_refresh_dead(account, rt, reason) }
+    fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
+        Store.mark_dead_if_unchanged(account, expected, rt, reason)?
+    }
 }
 
 test "MemoryStore and CoordinatedStore provide single-flight coalescing, and write failure after response keeps old record whole" {

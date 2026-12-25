@@ -77,12 +77,22 @@ priv fn count_query_param(query: str, wanted: str) -> UniqueParam {
     UniqueParam { count, value }
 }
 
-priv fn collect_callback_secrets(base_secrets: [str], code_val: str) -> Vec<str> {
+priv fn collect_callback_secrets(base_secrets: [str], query: str) -> Vec<str> {
     let out: Vec<str> = []
     for s in base_secrets {
         if !s.is_empty() { out.push(s.clone()) }
     }
-    if !code_val.is_empty() { out.push(code_val.clone()) }
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let .Ok(pair) = (try part.split_once("=")) else { continue }
+        let k = ""
+        std.enc.push_percent_decode_form_lossy(mut k, pair.before)
+        if k == "code" && !pair.after.is_empty() {
+            let v = ""
+            std.enc.push_percent_decode_form_lossy(mut v, pair.after)
+            if !v.is_empty() { out.push(v) }
+        }
+    }
     out
 }
 
@@ -131,12 +141,13 @@ priv fn evaluate_callback_query(
         return .Some(.Err(Error.Protocol { detail: "callback contains duplicate error_description parameter" }))
     }
     if err_p.count == 1u64 && !err_p.value.is_empty() {
-        let all_secrets = collect_callback_secrets(secrets, code_p.value)
+        let all_secrets = collect_callback_secrets(secrets, query)
         defer wipe_str_vec(mut all_secrets)
+        let raw_code = sanitize_text(err_p.value)
         let cleaned_code = redact_text(err_p.value, all_secrets.view_of())
         let code = if cleaned_code.is_empty() { "unknown_error" } else { cleaned_code }
         let desc = redact_text(desc_p.value, all_secrets.view_of())
-        let err = if code == "access_denied" {
+        let err = if raw_code == "access_denied" {
             Error.Denied { code, description: desc }
         } else {
             Error.OAuth { code, description: desc, status: 0u16 }

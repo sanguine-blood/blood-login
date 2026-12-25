@@ -87,12 +87,26 @@ priv fn same_endpoint_url(req_url: str, endpoint_url: str) -> bool {
 }
 
 /// Configuration for the `Authorized` `http.Client` layer. `origins` has no default and must name every origin permitted to receive the token.
-@derive(std.Eq, std.Show)
+@derive(std.Eq)
 pub struct AuthorizedConfig {
     pub provider: Provider
     pub account: str
     pub origins: Vec<Origin>
     pub token_timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS
+}
+
+impl std.Show for AuthorizedConfig {
+    fn show(c: AuthorizedConfig, mut s: str) {
+        s.push("AuthorizedConfig { provider: ")
+        s.push(std.text.show(c.provider))
+        s.push(", account: ")
+        s.push(sanitize_text(c.account))
+        s.push(", origins: ")
+        s.push(std.text.show(c.origins))
+        s.push(", token_timeout_ms: ")
+        s.push(std.text.show(c.token_timeout_ms))
+        s.push(" }")
+    }
 }
 
 priv fn authz_error_to_client(req: http.ClientRequest, err: Error) -> http.ClientError {
@@ -108,10 +122,27 @@ priv fn authz_error_to_client(req: http.ClientRequest, err: Error) -> http.Clien
     }
 }
 
+priv fn is_well_known_discovery_url(req_url: str, provider: Provider) -> bool {
+    let .Ok(r) = (try http.parse_url(req_url)) else { return false }
+    let path = url_path_only(r.target)
+    if !path.starts_with("/.well-known/oauth-authorization-server")
+        && !path.ends_with("/.well-known/openid-configuration")
+    {
+        return false
+    }
+    let ref_url = if !provider.issuer.is_empty() { provider.issuer } else { provider.token_url }
+    if ref_url.is_empty() { return false }
+    let .Ok(ref_parsed) = (try http.parse_url(ref_url)) else { return false }
+    r.scheme == ref_parsed.scheme
+        && r.port == ref_parsed.port
+        && normalize_origin_host(r.host) == normalize_origin_host(ref_parsed.host)
+}
+
 priv fn is_provider_oauth_endpoint(url: str, provider: Provider) -> bool {
     same_endpoint_url(url, provider.token_url)
         || same_endpoint_url(url, provider.device_url)
         || same_endpoint_url(url, provider.revoke_url)
+        || is_well_known_discovery_url(url, provider)
 }
 
 priv fn should_authorize(req: http.ClientRequest, origins: [Origin], provider: Provider = Provider { token_url: "", client_id: "" }) -> bool {
@@ -125,7 +156,7 @@ priv fn should_authorize(req: http.ClientRequest, origins: [Origin], provider: P
 }
 
 priv fn clone_request_with_bearer(req: http.ClientRequest, tok: Token) -> http.ClientRequest fails { http.ClientError } {
-    if !tok.kind.is_empty() && !std.text.eq_ignore_ascii_case(tok.kind, "bearer") {
+    if !std.text.eq_ignore_ascii_case(tok.kind, "bearer") {
         fail authz_error_to_client(req, Error.Protocol { detail: "unsupported token_type for Bearer authorization" })
     }
     let tok_str = tok.access.reveal()

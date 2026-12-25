@@ -51,6 +51,13 @@ pub layer CoordinatedStore(): Store needs { Store } {
     fn mark_refresh_dead(account: str, rt: Secret, reason: str) {
         hub_mark_dead(coord_hub, account, rt, reason)
     }
+    fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
+        let cur = Store.load(account)?
+        if cur is .Some(latest) && latest == expected && !reason.is_empty() {
+            hub_mark_dead(coord_hub, account, rt, reason)
+        }
+        cur
+    }
 }
 
 priv struct MemStoreState {
@@ -84,19 +91,19 @@ pub layer MemoryStore(): Store {
                 .Some(i) => st.entries[i].1 = stored.clone()
                 .None => st.entries.push((account.clone(), stored.clone()))
             }
+            hub_clear_dead(hub, account)
         }
-        hub_clear_dead(hub, account)
     }
 
     fn remove(account: str) -> bool fails { Error } {
-        let removed = state.with { mut st =>
-            match st.entries.find_index({ e => e.0 == account }) {
+        state.with { mut st =>
+            let removed = match st.entries.find_index({ e => e.0 == account }) {
                 .Some(i) => st.entries.try_remove(i) is .Some(_)
                 .None => false
             }
+            hub_clear_dead(hub, account)
+            removed
         }
-        hub_clear_dead(hub, account)
-        removed
     }
 
     fn list() -> Vec<AccountInfo> fails { Error } {
@@ -122,7 +129,7 @@ pub layer MemoryStore(): Store {
                 .Some(i) => .Some(st.entries[i].1.clone())
                 .None => .None
             }
-            match change(cur.clone()) {
+            let res: Option<Token> = match change(cur.clone()) {
                 .Keep => cur
                 .Save { token } => {
                     changed = true
@@ -141,8 +148,9 @@ pub layer MemoryStore(): Store {
                     .None
                 }
             }
+            if changed { hub_clear_dead(hub, account) }
+            res
         }
-        if changed { hub_clear_dead(hub, account) }
         out
     }
 
@@ -157,5 +165,17 @@ pub layer MemoryStore(): Store {
     }
     fn mark_refresh_dead(account: str, rt: Secret, reason: str) {
         hub_mark_dead(hub, account, rt, reason)
+    }
+    fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
+        state.with { mut st =>
+            let cur: Option<Token> = match st.entries.find_index({ e => e.0 == account }) {
+                .Some(i) => .Some(st.entries[i].1.clone())
+                .None => .None
+            }
+            if cur is .Some(latest) && latest == expected && !reason.is_empty() {
+                hub_mark_dead(hub, account, rt, reason)
+            }
+            cur
+        }
     }
 }

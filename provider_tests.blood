@@ -291,6 +291,29 @@ priv fn with_scripted_server<R>(
     }
 }
 
+priv fn parse_token_response(
+    status: u16,
+    body: str,
+    now: std.time.Timestamp,
+    secrets: [str],
+) -> Token fails { Error } {
+    match try parse_token_response_raw(status, body, now, secrets) {
+        .Ok(tok) => tok
+        .Err(ce) => fail ce.error
+    }
+}
+
+priv fn refresh_token_request(
+    provider: Provider,
+    refresh_token: Secret,
+    timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS,
+) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
+    match try refresh_token_request_classified(provider, refresh_token, timeout_ms) {
+        .Ok(tok) => tok
+        .Err(ce) => fail ce.error
+    }
+}
+
 test "scripted loopback server captures requests and serves replies" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
         with_scripted_server([json_reply(200u16, "{\"ok\":true}")]) { srv =>

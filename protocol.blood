@@ -72,11 +72,8 @@ priv fn validate_url(url: str, field: str) -> http.Url fails { Error } {
     if url.contains("#") {
         fail Error.InvalidConfig { detail: "$field must not contain a fragment" }
     }
-    for i in 0u64..url.len() {
-        let b = url.byte(i)
-        if b <= 0x20u8 || b == 0x7Fu8 {
-            fail Error.InvalidConfig { detail: "$field contains invalid characters" }
-        }
+    if has_unsafe_url_chars(url) {
+        fail Error.InvalidConfig { detail: "$field contains invalid characters" }
     }
     let parsed = match try http.parse_url(url) {
         .Ok(u) => move u
@@ -105,11 +102,8 @@ priv fn validate_server_url(url: str, field: str, allow_fragment: bool) -> http.
     if !allow_fragment && url.contains("#") {
         fail Error.Protocol { detail: "$field must not contain a fragment" }
     }
-    for i in 0u64..url.len() {
-        let b = url.byte(i)
-        if b <= 0x20u8 || b == 0x7Fu8 {
-            fail Error.Protocol { detail: "$field contains invalid characters" }
-        }
+    if has_unsafe_url_chars(url) {
+        fail Error.Protocol { detail: "$field contains invalid characters" }
     }
     let to_parse = if allow_fragment {
         match try url.split_once("#") {
@@ -443,28 +437,45 @@ priv fn collect_provider_secrets(provider: Provider, extra: [str]) -> Vec<str> {
     out
 }
 
-priv fn post_token_pairs(
+priv fn post_token_pairs_classified(
     provider: Provider,
     mut pairs: Vec<(str, str)>,
     timeout_ms: u64,
     extra_secrets: [str],
-) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
-    validate_token_params(provider.token_params.view_of())?
+) -> Token needs { http.Client, std.sys.Clock } fails { ClassifiedError } {
+    if (try validate_token_params(provider.token_params.view_of())) is .Err(error) {
+        fail ClassifiedError { raw_code: "", error }
+    }
     let secrets = collect_provider_secrets(provider, extra_secrets)
     defer wipe_str_vec(mut secrets)
     for tp in provider.token_params {
         pairs.push((tp.0.clone(), tp.1.clone()))
     }
-    let (status, body) = post_form(
+    let (status, body) = match try post_form(
         provider.token_url,
         provider,
         pairs.view_of(),
         timeout_ms,
         "token endpoint",
         secrets.view_of(),
-    )?
+    ) {
+        .Ok(r) => r
+        .Err(error) => fail ClassifiedError { raw_code: "", error }
+    }
     let now = std.sys.Clock.wall()
-    parse_token_response(status, body, now, secrets.view_of())?
+    parse_token_response_raw(status, body, now, secrets.view_of())?
+}
+
+priv fn post_token_pairs(
+    provider: Provider,
+    mut pairs: Vec<(str, str)>,
+    timeout_ms: u64,
+    extra_secrets: [str],
+) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
+    match try post_token_pairs_classified(provider, mut pairs, timeout_ms, extra_secrets) {
+        .Ok(tok) => tok
+        .Err(ce) => fail ce.error
+    }
 }
 
 priv fn exchange_code(
@@ -491,12 +502,14 @@ priv fn exchange_code(
     post_token_pairs(provider, mut pairs, timeout_ms, extras.view_of())?
 }
 
-priv fn refresh_token_request(
+priv fn refresh_token_request_classified(
     provider: Provider,
     refresh_token: Secret,
     timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS,
-) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
-    validate_provider_urls(provider)?
+) -> Token needs { http.Client, std.sys.Clock } fails { ClassifiedError } {
+    if (try validate_provider_urls(provider)) is .Err(error) {
+        fail ClassifiedError { raw_code: "", error }
+    }
     let rt_str = refresh_token.reveal()
     defer std.text.zeroize(mut rt_str)
     let pairs: Vec<(str, str)> = [
@@ -506,5 +519,5 @@ priv fn refresh_token_request(
     defer wipe_pairs(mut pairs)
     let extras: Vec<str> = [rt_str.clone()]
     defer wipe_str_vec(mut extras)
-    post_token_pairs(provider, mut pairs, timeout_ms, extras.view_of())?
+    post_token_pairs_classified(provider, mut pairs, timeout_ms, extras.view_of())?
 }

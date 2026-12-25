@@ -72,11 +72,11 @@ priv fn parse_device_auth_response(status: u16, body: str, secrets: [str]) -> De
     }
     let ks = keys.view_of()
     let vs = values.view_of()
-    let all_secrets = collect_response_secrets(ks, vs, ["device_code"], secrets)
+    let all_secrets = collect_all_response_secrets(ks, vs, secrets)
     defer wipe_str_vec(mut all_secrets)
     let has_dc = json_obj_str(ks, vs, "device_code") is .Some(dc) && !dc.is_empty()
-    if parse_oauth_error_from_obj(status, ks, vs, !has_dc, all_secrets.view_of()) is .Some(err) {
-        fail err
+    if parse_oauth_error_from_obj(status, ks, vs, !has_dc, all_secrets.view_of()) is .Some(ce) {
+        fail ce.error
     }
     if status < 200u16 || status >= 300u16 {
         fail Error.Http { detail: "device endpoint returned HTTP $status" }
@@ -117,7 +117,7 @@ priv fn device_sleep(wait_ns: u64) needs { std.sys.Clock, std.tasks.Tasks } fail
     let c0 = std.sys.Clock.now()
     let m0 = std.sync.wait_clock_ns()
     let diff = if c0 >= m0 { c0 - m0 } else { m0 - c0 }
-    if diff < 50_000_000u64 {
+    if diff < 1_000_000_000u64 {
         if (try std.tasks.sleep(std.time.nanos(wait_ns))) is .Err(_) {
             fail Error.Cancelled
         }
@@ -136,15 +136,15 @@ priv enum DevicePollStep {
     Backoff,
 }
 
-priv fn classify_device_poll_error(status: u16, move err: Error) -> DevicePollStep fails { Error } {
-    match move err {
+priv fn classify_device_poll_error(status: u16, move ce: ClassifiedError) -> DevicePollStep fails { Error } {
+    match move ce.error {
         .OAuth { code, description, .. } => {
-            if code == "authorization_pending" || (status == 428u16 && code == "precondition_required") {
+            if ce.raw_code == "authorization_pending" || (status == 428u16 && ce.raw_code == "precondition_required") {
                 return .Pending
             }
-            if code == "slow_down" { return .SlowDown }
-            if code == "access_denied" { fail Error.Denied { code, description } }
-            if code == "expired_token" { fail Error.Expired }
+            if ce.raw_code == "slow_down" { return .SlowDown }
+            if ce.raw_code == "access_denied" { fail Error.Denied { code, description } }
+            if ce.raw_code == "expired_token" { fail Error.Expired }
             if status == 428u16 { return .Pending }
             fail Error.OAuth { code, description, status }
         }
@@ -171,9 +171,9 @@ priv fn device_poll_once(
         poll_pairs.push((tp.0.clone(), tp.1.clone()))
     }
     match try post_form_raw(provider.token_url, provider, poll_pairs.view_of(), timeout_ms, "token endpoint", poll_secrets.view_of()) {
-        .Ok((status, body)) => match try parse_token_response(status, body, std.sys.Clock.wall(), poll_secrets.view_of()) {
+        .Ok((status, body)) => match try parse_token_response_raw(status, body, std.sys.Clock.wall(), poll_secrets.view_of()) {
             .Ok(token) => .Done { token }
-            .Err(err) => classify_device_poll_error(status, move err)?
+            .Err(ce) => classify_device_poll_error(status, move ce)?
         }
         .Err(pe) if pe.transient => .Backoff
         .Err(pe) => fail pe.err
@@ -233,9 +233,8 @@ pub fn device(
         let wait_secs = if backoff_secs > 0u64 { backoff_secs } else { interval_secs }
         let wait_ns = std.u64.saturating_mul(wait_secs, 1_000_000_000u64)
         let remaining_ns = deadline_ns - now_ns
-        if wait_ns > remaining_ns { fail Error.Expired }
-        device_sleep(wait_ns)?
-        if std.sys.Clock.now() > deadline_ns { fail Error.Expired }
+        let sleep_ns = std.num.min<u64>(wait_ns, remaining_ns)
+        device_sleep(sleep_ns)?
         match device_poll_once(provider, auth.device_code, options.token_timeout_ms)? {
             .Done { token } => return token
             .Pending => { backoff_secs = 0u64 }

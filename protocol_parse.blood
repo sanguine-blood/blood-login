@@ -1,6 +1,12 @@
 /// JSON token and OAuth error response parsers.
 namespace login
 
+/// Carries the raw unredacted OAuth error code for internal protocol classification alongside the redacted public `Error`.
+priv struct ClassifiedError {
+    priv raw_code: str
+    priv error: Error
+}
+
 priv fn json_obj_get(keys: [str], values: [std.json.Value], wanted: str) -> Option<std.json.Value> {
     let n = std.num.min<u64>(keys.len(), values.len())
     for i in 0u64..n {
@@ -103,10 +109,14 @@ priv fn compute_expiry(now: std.time.Timestamp, secs: i64) -> Option<std.time.Ti
     }
 }
 
-priv fn make_oauth_error(status: u16, raw_code: str, raw_desc: str, secrets: [str]) -> Error {
+priv fn make_classified_oauth_error(status: u16, raw_code: str, raw_desc: str, secrets: [str]) -> ClassifiedError {
+    let clean_raw = sanitize_text(raw_code)
     let code = redact_text(raw_code, secrets)
     let final_code = if code.is_empty() { "unknown_error" } else { code }
-    Error.OAuth { code: final_code, description: redact_text(raw_desc, secrets), status }
+    ClassifiedError {
+        raw_code: if clean_raw.is_empty() { "unknown_error" } else { clean_raw },
+        error: Error.OAuth { code: final_code, description: redact_text(raw_desc, secrets), status },
+    }
 }
 
 priv fn parse_error_member(
@@ -116,9 +126,9 @@ priv fn parse_error_member(
     values: [std.json.Value],
     top_desc: str,
     secrets: [str],
-) -> Error {
+) -> ClassifiedError {
     match err_val {
-        .Str { value } => make_oauth_error(status, value, top_desc, secrets)
+        .Str { value } => make_classified_oauth_error(status, value, top_desc, secrets)
         .Object { keys: ekeys, values: evals } => {
             let eks = ekeys.view_of()
             let evs = evals.view_of()
@@ -129,9 +139,9 @@ priv fn parse_error_member(
                 ?? json_obj_str(eks, evs, "description")
                 ?? json_obj_str(eks, evs, "error_description")
                 ?? top_desc
-            make_oauth_error(status, raw_code, raw_desc, secrets)
+            make_classified_oauth_error(status, raw_code, raw_desc, secrets)
         }
-        _ => make_oauth_error(status, json_obj_str(keys, values, "code") ?? "unknown_error", top_desc, secrets)
+        _ => make_classified_oauth_error(status, json_obj_str(keys, values, "code") ?? "unknown_error", top_desc, secrets)
     }
 }
 
@@ -141,7 +151,7 @@ priv fn parse_oauth_error_from_obj(
     values: [std.json.Value],
     allow_top_code_on_2xx: bool,
     secrets: [str],
-) -> Option<Error> {
+) -> Option<ClassifiedError> {
     let top_desc = json_obj_str(keys, values, "error_description")
         ?? json_obj_str(keys, values, "message")
         ?? json_obj_str(keys, values, "description")
@@ -151,7 +161,7 @@ priv fn parse_oauth_error_from_obj(
     }
     let allow_top_code = status < 200u16 || status >= 300u16 || allow_top_code_on_2xx
     if allow_top_code && json_obj_str(keys, values, "code") is .Some(raw_code) && !raw_code.is_empty() {
-        return .Some(make_oauth_error(status, raw_code, top_desc, secrets))
+        return .Some(make_classified_oauth_error(status, raw_code, top_desc, secrets))
     }
     .None
 }
@@ -167,7 +177,7 @@ priv fn is_valid_bearer_value(tok: str) -> bool {
 
 priv fn parse_bearer_token_type(ks: [str], vs: [std.json.Value]) -> str fails { Error } {
     match json_obj_get(ks, vs, "token_type") {
-        .None | .Some(.Null) => "Bearer"
+        .None => "Bearer"
         .Some(.Str { value }) if std.text.eq_ignore_ascii_case(value, "bearer") => "Bearer"
         _ => fail Error.Protocol { detail: "unsupported token_type in token response" }
     }
@@ -176,7 +186,7 @@ priv fn parse_bearer_token_type(ks: [str], vs: [std.json.Value]) -> str fails { 
 priv fn parse_token_scopes(ks: [str], vs: [std.json.Value], secrets: [str]) -> Vec<str> fails { Error } {
     let scopes: Vec<str> = []
     match json_obj_get(ks, vs, "scope") {
-        .None | .Some(.Null) => ()
+        .None => ()
         .Some(.Str { value }) => {
             for part in value.split(" ") {
                 let clean = redact_text(part, secrets)
@@ -196,48 +206,37 @@ priv fn parse_token_expiry(ks: [str], vs: [std.json.Value], now: std.time.Timest
 
 priv fn optional_secret_field_strict(ks: [str], vs: [std.json.Value], name: str) -> Option<Secret> fails { Error } {
     match json_obj_get(ks, vs, name) {
-        .None | .Some(.Null) => .None
+        .None => .None
         .Some(.Str { value }) => if value.is_empty() { .None } else { .Some(Secret.new(value)) }
         _ => fail Error.Protocol { detail: "token response $name must be a string" }
     }
 }
 
-priv fn collect_response_secrets(ks: [str], vs: [std.json.Value], fields: [str], base: [str]) -> Vec<str> {
+priv fn is_secret_json_key(k: str) -> bool {
+    k == "access_token" || k == "refresh_token" || k == "id_token" || k == "device_code"
+}
+
+/// Collects every non-empty string value across all four secret JSON fields (including duplicate keys) plus `base`.
+priv fn collect_all_response_secrets(ks: [str], vs: [std.json.Value], base: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for s in base {
         if !s.is_empty() { out.push(s.clone()) }
     }
-    for f in fields {
-        if json_obj_str(ks, vs, f) is .Some(v) && !v.is_empty() {
-            out.push(v)
+    let n = std.num.min<u64>(ks.len(), vs.len())
+    for i in 0u64..n {
+        if is_secret_json_key(ks[i]) && vs[i] is .Str { value } && !value.is_empty() {
+            out.push(value.clone())
         }
     }
     out
 }
 
-priv fn parse_token_response(
-    status: u16,
-    body: str,
+priv fn parse_token_fields(
+    ks: [str],
+    vs: [std.json.Value],
     now: std.time.Timestamp,
     secrets: [str],
 ) -> Token fails { Error } {
-    if status >= 300u16 && status < 400u16 {
-        fail Error.Http { detail: "token endpoint redirect refused (HTTP $status)" }
-    }
-    let root = decode_json_object(status, body, "token response", "token endpoint")?
-    let .Object { keys, values } = move root else {
-        fail Error.Protocol { detail: "token response is not a JSON object" }
-    }
-    let ks = keys.view_of()
-    let vs = values.view_of()
-    let all_secrets = collect_response_secrets(ks, vs, ["access_token", "refresh_token", "id_token"], secrets)
-    defer wipe_str_vec(mut all_secrets)
-    if parse_oauth_error_from_obj(status, ks, vs, true, all_secrets.view_of()) is .Some(err) {
-        fail err
-    }
-    if status < 200u16 || status >= 300u16 {
-        fail Error.Http { detail: "token endpoint returned HTTP $status" }
-    }
     let access_str = match json_obj_str(ks, vs, "access_token") {
         .Some(a) if !a.is_empty() => a
         _ => fail Error.Protocol { detail: "token response missing access_token" }
@@ -250,7 +249,39 @@ priv fn parse_token_response(
         refresh: optional_secret_field_strict(ks, vs, "refresh_token")?,
         id: optional_secret_field_strict(ks, vs, "id_token")?,
         kind: parse_bearer_token_type(ks, vs)?,
-        scopes: parse_token_scopes(ks, vs, all_secrets.view_of())?,
+        scopes: parse_token_scopes(ks, vs, secrets)?,
         expires: parse_token_expiry(ks, vs, now),
+    }
+}
+
+priv fn parse_token_response_raw(
+    status: u16,
+    body: str,
+    now: std.time.Timestamp,
+    secrets: [str],
+) -> Token fails { ClassifiedError } {
+    if status >= 300u16 && status < 400u16 {
+        fail ClassifiedError { raw_code: "", error: Error.Http { detail: "token endpoint redirect refused (HTTP $status)" } }
+    }
+    let root = match try decode_json_object(status, body, "token response", "token endpoint") {
+        .Ok(v) => move v
+        .Err(error) => fail ClassifiedError { raw_code: "", error }
+    }
+    let .Object { keys, values } = move root else {
+        fail ClassifiedError { raw_code: "", error: Error.Protocol { detail: "token response is not a JSON object" } }
+    }
+    let ks = keys.view_of()
+    let vs = values.view_of()
+    let all_secrets = collect_all_response_secrets(ks, vs, secrets)
+    defer wipe_str_vec(mut all_secrets)
+    if parse_oauth_error_from_obj(status, ks, vs, true, all_secrets.view_of()) is .Some(ce) {
+        fail ce
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail ClassifiedError { raw_code: "", error: Error.Http { detail: "token endpoint returned HTTP $status" } }
+    }
+    match try parse_token_fields(ks, vs, now, all_secrets.view_of()) {
+        .Ok(tok) => tok
+        .Err(error) => fail ClassifiedError { raw_code: "", error }
     }
 }

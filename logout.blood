@@ -39,19 +39,28 @@ pub fn logout(
         .None
     }
 
-    // Always remove the local record even if revocation failed or the caller's scope was cancelled.
-    let remove_res: Result<bool, Error> = .Ok(false)
-    {
-        defer {
-            scope {
-                remove_res = try Store.remove(account)
+    // Always remove the local record even if revocation failed or was cancelled.
+    // When cancellation already fired during revocation, bound the shielded lock wait so a wedged external store lock cannot hang forever; otherwise let caller cancellation interrupt lock waiting normally.
+    let cancelled = revoke_err is .Some(.Cancelled) || std.tasks.scope_cancelled()
+    if cancelled {
+        let remove_res: Result<bool, Error> = .Ok(false)
+        {
+            defer {
+                scope {
+                    remove_res = try {
+                        with_timeout(std.time.millis(500)) {
+                            try Store.remove(account)
+                        }
+                    } catch {
+                        std.tasks.Timeout {} => .Err(Error.TimedOut { detail: "timed out waiting for store lock" })
+                    }
+                }
             }
         }
-    }
-    let _ = remove_res?
-    if revoke_err is .Some(.Cancelled) || std.tasks.scope_cancelled() {
+        let _ = remove_res?
         fail Error.Cancelled
     }
+    let _ = Store.remove(account)?
     if revoke_err is .Some(err) {
         fail Error.RevokeFailed { detail: std.text.show(err) }
     }

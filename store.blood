@@ -31,6 +31,14 @@ pub shareable service Store {
     priv fn is_refresh_dead(_account: str, _rt: Secret) -> Option<str> { .None }
     /// Marks `rt` as rejected for `account` with `reason` so it is never sent again.
     priv fn mark_refresh_dead(_account: str, _rt: Secret, _reason: str) { () }
+    /// Atomically checks whether `account` still holds `expected`; if unchanged, marks `rt` dead with `reason` (when non-empty) under the store lock and returns `.Some(expected)`. Otherwise returns the current record (or `.None` if removed) without marking dead.
+    priv fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
+        let cur = Store.load(account)?
+        if cur is .Some(latest) && latest == expected && !reason.is_empty() {
+            Store.mark_refresh_dead(account, rt, reason)
+        }
+        cur
+    }
 }
 
 priv struct RefreshLockTable {
@@ -185,19 +193,19 @@ priv fn decode_account_entry(name: str, val: std.json.Value, display_path: str) 
         _ => fail Error.Store { path: display_path.clone(), detail: "account entry missing access_token" }
     }
     let refresh: Option<Secret> = match json_obj_get(ks, vs, "refresh_token") {
-        .None | .Some(.Null) => .None
+        .None => .None
         .Some(.Str { value }) => if value.is_empty() { .None } else { .Some(Secret.new(value)) }
         _ => fail Error.Store { path: display_path.clone(), detail: "refresh_token must be a string" }
     }
     let kind = match json_obj_get(ks, vs, "token_type") {
-        .None | .Some(.Null) => "Bearer"
-        .Some(.Str { value }) if std.text.eq_ignore_ascii_case(value, "bearer") || value.is_empty() => "Bearer"
+        .None => "Bearer"
+        .Some(.Str { value }) if std.text.eq_ignore_ascii_case(value, "bearer") => "Bearer"
         .Some(.Str { .. }) => fail Error.Store { path: display_path.clone(), detail: "unsupported token_type in token store" }
         _ => fail Error.Store { path: display_path.clone(), detail: "token_type must be a string" }
     }
     let scopes: Vec<str> = []
     match json_obj_get(ks, vs, "scope") {
-        .None | .Some(.Null) => ()
+        .None => ()
         .Some(.Str { value }) => {
             for part in value.split(" ") {
                 if !part.is_empty() { scopes.push(part.clone()) }
@@ -206,7 +214,7 @@ priv fn decode_account_entry(name: str, val: std.json.Value, display_path: str) 
         _ => fail Error.Store { path: display_path.clone(), detail: "scope must be a string" }
     }
     let expires: Option<std.time.Timestamp> = match json_obj_get(ks, vs, "expires_at") {
-        .None | .Some(.Null) => .None
+        .None => .None
         .Some(.Str { value }) if value.is_empty() => .None
         .Some(.Str { value }) => match try std.time.parse_rfc3339(value) {
             .Ok(ts) => .Some(ts)
@@ -509,5 +517,20 @@ pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
     }
     fn mark_refresh_dead(account: str, rt: Secret, reason: str) {
         hub_mark_dead(refresh_hub, account, rt, reason)
+    }
+    fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
+        let resolved = resolve_store_path(path)?
+        ensure_parent_dir_0700(resolved, path)?
+        let lock_fd = acquire_lock("${resolved}.lock", path)?
+        defer unlock_and_close(move lock_fd)
+        let doc = read_store_doc(resolved, path)?
+        let cur: Option<Token> = match doc_find_index(doc, account) {
+            .Some(i) => .Some(doc.accounts[i].token.clone())
+            .None => .None
+        }
+        if cur is .Some(latest) && latest == expected && !reason.is_empty() {
+            hub_mark_dead(refresh_hub, account, rt, reason)
+        }
+        cur
     }
 }

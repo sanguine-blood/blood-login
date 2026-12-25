@@ -172,7 +172,7 @@ test "strict parsing rejects wrong-typed refresh_token, conflicting HTTP 200 cod
     assert (try parse_token_response(200u16, "{\"access_token\":\"a\",\"refresh_token\":123}", now, [])) is .Err(.Protocol { .. })
 
     // HTTP 200 response with both access_token and top-level error code fails Error.OAuth.
-    assert (try parse_token_response(200u16, "{\"access_token\":\"a\",\"code\":\"invalid_grant\"}", now, [])) is .Err(.OAuth { code: "invalid_grant", .. })
+    assert (try parse_token_response(200u16, "{\"access_token\":\"tok-1\",\"code\":\"invalid_grant\"}", now, [])) is .Err(.OAuth { code: "invalid_grant", .. })
 
     // Malformed RFC 9207 authorization_response_iss_parameter_supported ("true" string instead of bool) fails Error.Protocol.
     assert (try parse_discovery_doc("https://a.test", "{\"issuer\":\"https://a.test\",\"authorization_endpoint\":\"https://a.test/a\",\"token_endpoint\":\"https://a.test/t\",\"authorization_response_iss_parameter_supported\":\"true\"}")) is .Err(.Protocol { .. })
@@ -261,7 +261,7 @@ test "cancelled logout still removes the local record unconditionally on both Fi
     }
 }
 
-test "SIGKILL of a refreshing process between token response and store commit leaves prior record whole and lock released" {
+test "simulated SIGKILL of a lock-holding child between token response and store commit leaves prior record whole and lock released" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
         let tmp = std.r#test.TempDir.with_prefix("blood-login-sigkill-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
