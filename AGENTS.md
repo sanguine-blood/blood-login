@@ -1,39 +1,47 @@
 # blood-login
 
-OAuth login for command-line programs: signs in through the browser or with a device code, keeps the token in a private file, and attaches it to requests, refreshed when needed. The package and its namespace are called `login`. Pure Blood, no FFI. `blood guide` explains the language.
+OAuth 2.0 login for command-line programs: signs in through the browser or with a device code, keeps tokens in a private file, refreshes tokens safely across tasks and processes, and attaches them to requests for named origins. The package and its namespace are called `login`, and `workspace.blood` pins the toolchain. Pure Blood, no FFI. `blood guide` explains the language.
 
 ## Commands
 
 ```sh
-scripts/gates.sh            # all of these and the checks of its own
+scripts/gates.sh            # all of these and the checks of its own, side by side
 blood check
-blood lint
-bandage
+blood lint login demo
+bandage --fail-on warn
 blood test                  # also with --release, --asan and --tsan
 ```
 
 A change is finished when `scripts/gates.sh` passes. `blood check` does not lower code, so it misses what `blood test` finds. `PATH` needs `$HOME/.blood/bin` and `$HOME/.local/bin`.
 
+## Layout
+
+- `types.blood` defines `Secret` (constant-time equality, `<secret>` in `Show`), `Provider`, `Redirect`, `Token`, `AccountInfo`, `StoreAction`, `Error`, and text sanitization and secret redaction (`sanitize_text`, `redact_text`).
+- `protocol.blood` and `protocol_parse.blood` implement PKCE S256 (RFC 7636), state generation, URL validation (https or loopback only, no fragments), form encoding, client authentication in body or HTTP Basic, token/device/revocation POST requests (`Connection: close`, 1 MiB cap, redirects refused), and JSON response and error parsing.
+- `discover.blood` implements RFC 8414 authorization server metadata discovery with OpenID Connect Discovery fallback, validating `issuer` and endpoints and forwarding `authorization_response_iss_parameter_supported` to `Provider.require_iss`.
+- `listener.blood` is the event-driven loopback HTTP callback listener (RFC 8252): binds `127.0.0.1` (and `::1` for `.Localhost`), serves connections concurrently with a 10 s per-connection read limit and a cap of 64 active connections, enforces strict HTTP/1.x parsing, exact path/host/state/RFC 9207 `iss` checks, and returns escaped self-contained HTML pages with security headers.
+- `browser.blood` implements `Browser` (`Browser.System`, `Browser.Never`), `Prompt`, `Step`, `Attempt` (`start`, `url`, `redirect_uri`, `port`, `wait`, `redeem`, `close`), and `browser(...)`.
+- `device.blood` implements the RFC 8628 device authorization grant flow, including Google's `verification_url` field and HTTP 428 pending responses.
+- `store.blood` defines the shareable `Store` service, `RefreshHub` single-flight state, and `FileStore(path)` with `0600` atomic writes, `0700` parent creation, symlink and unknown-member preservation, non-regular lock rejection, writability probing, and cancellable advisory file locks.
+- `memory_store.blood` provides `MemoryStore()` and `CoordinatedStore()` (wrapping custom 5-method `Store` layers with in-process single-flight coalescing, failure sharing, and rejected-refresh-token tracking).
+- `refresh.blood` implements `token`, `token_with`, `renew`, and `renew_with`: 60-second leeway, single-flight coalescing and failure sharing, cancellation-shielded in-flight refresh execution, full-`Token` CAS updates, and concurrent sign-in/logout precedence.
+- `logout.blood` implements RFC 7009 token revocation followed by unconditional local record removal.
+- `authorized.blood` provides `Origin` and the `Authorized` `http.Client` middleware layer: origin-scoped bearer attachment, caller header preservation, single-refresh 401 retry, batch deduplication in `execute_all`, and request header zeroization.
+- `provider_tests.blood` holds the scripted loopback HTTP server shared by the test suite; the other `*_tests.blood` files test each module and its edge cases.
+- `examples/demo` holds the two programs in the README (`demo.main` and `demo.chatgpt.main`). The `readme` gate compares them and the `package.blood`/`workspace.blood` blocks with `README.md`.
+
 ## Invariants
 
-- Tokens, codes, verifiers and client secrets never appear in `Show`, in errors, in the prompt or on the listener's pages.
-- Only a `GET` for the redirect path with the listener's own address in `Host` and the right `state` can end the wait for the browser. Everything else gets an error page and changes nothing.
-- One refresh at a time for each account, across tasks and processes. Once begun it runs to its end and is stored, even if its caller was cancelled, because the server may have thrown the old refresh token away already.
-- No lock on the file is held during a request. Signing in or out during a refresh wins over the refresh.
-- The file has mode 0600 and is always whole. A damaged one is an error with its path and is never overwritten. Members that this version does not know survive.
-- `Authorized` sends a token to the origins it was given and to no other.
+- Tokens, authorization codes, PKCE verifiers, device codes, and client secrets never appear in `Show`, errors, prompts, or listener pages, even when echoed back by a server in raw or percent-encoded form. Outgoing request buffers and form pairs are zeroized before release.
+- Text from outside (server error codes, descriptions, scopes, account names, app names) passes through `sanitize_text` or `redact_text` (stripping control and bidirectional formatting characters) and HTML escaping on listener pages.
+- Only a `GET` for the exact redirect path with a single matching `Host` header, matching `state`, and valid `iss` (when required or present with `issuer`) can end the wait for the browser. Everything else gets an escaped error page and changes nothing.
+- One refresh at a time for each account, across tasks and processes. Once begun it runs to its end inside a shielded scope and is stored with a full-`Token` CAS check, even if its caller was cancelled, because a rotating server may have already invalidated the old refresh token.
+- Uncancelled followers waiting on a leader that was cancelled before starting the network request retry instead of failing with `Error.Cancelled`. A `renew` follower never returns the exact refused token.
+- No lock on the store file is held during a network request. Signing in or out during a refresh wins over the refresh, whether the refresh succeeds or fails.
+- The store file has mode `0600` (in a `0700` directory when created) and is always whole. A damaged file or unknown format version fails with `Error.Store` naming the path and is never overwritten. Unknown JSON members survive rewrites. `Token.id` is never persisted.
+- `Authorized` sends a token only to the origins it was given (scheme, host, and port) and never overwrites a caller-provided `Authorization` header. `http.Client.Redirects` belongs outside (to the right of) `Authorized` and never underneath OAuth endpoint calls.
+- `package.blood` holds the version, and `README.md` repeats it as `blood-login@v<version>`, checked by `gate_version`.
+- `CHANGELOG.md` starts with `## Unreleased`, and each version has one `## <version> - <date>` section beginning with `Tested with Blood <release>.` and lists under `### Added`, `### Breaking`, `### Changed`, or `### Fixed`, checked by `gate_changelog`.
 - Files stay under 600 lines. Prose and comments are never wrapped by hand.
-- No symbolic links in the repository. Blood neither loads nor fetches a package that has one, which is why `CLAUDE.md` is a file that imports this one.
-- Tests need no network but loopback, and wait for events, never for a time.
-
-## While it is being built
-
-This section goes when the library is finished. The rest of this file is then brought up to date with the code, in the shape of `AGENTS.md` in `/Users/steve/dev/blood-work/handoff/refs/blood-curl`.
-
-- The job is in `/Users/steve/dev/blood-work/handoff/blood-login.md`, and the specification in `/Users/steve/dev/blood-work/handoff/specs/blood-login.md` decides. Read both whole before the first line of code, and again after a break or when your context was shortened.
-- Write only here, in `/Users/steve/dev/blood-work/login-work`, and at the end the report `/Users/steve/dev/blood-work/handoff/reports/blood-login.md`. Everything else on this computer is read-only.
-- Commit locally on the branch `build`. No push, no GitHub repository, no release, no ssh, no real accounts, no other model or agent service.
-- Delete with `trash`, never `rm`. Stop only processes that you started, by their id.
-- Put `bash /Users/steve/dev/blood-work/heavy.sh` in front of every command that keeps more than one core busy for more than a few seconds. Other agents share this Mac.
-- Test first, and see each test fail. Never weaken a test or a check to make something pass.
-- Look up Blood's syntax and standard library with `blood guide <topic>`, `blood map --sig` and `blood show SYM`. The language is too young to know from memory.
+- No symbolic links in the repository. Blood neither loads nor fetches a package that has one, which is why `CLAUDE.md` is a regular file containing `@AGENTS.md`.
+- Tests need no network other than loopback, ignore proxy environment variables, write temporary files under `TMPDIR` (never `/tmp`), and wait for events rather than polling sleeps.

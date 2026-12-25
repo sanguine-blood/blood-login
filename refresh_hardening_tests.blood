@@ -1,6 +1,52 @@
 /// Refresh concurrency, coalescing, CAS, store durability, Attempt.redeem, Authorized, and cancellation tests.
 namespace login
 
+priv fn drop_unit_sink(move s: std.sync.Sink<()>) {
+    std.sync.Sink.release(move s)
+}
+
+priv layer SignalLockStore(
+    move entered_lock: std.sync.Sink<()>,
+    move follower_joined: std.sync.Sink<()>,
+): Store needs { Store } {
+    defer drop_unit_sink(move entered_lock)
+    defer drop_unit_sink(move follower_joined)
+
+    fn load(account: str) -> Option<Token> fails { Error } { Store.load(account)? }
+    fn save(account: str, token: Token) fails { Error } { Store.save(account, token)? }
+    fn remove(account: str) -> bool fails { Error } { Store.remove(account)? }
+    fn list() -> Vec<AccountInfo> fails { Error } { Store.list()? }
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } { Store.update(account, change)? }
+    fn check_writable() fails { Error } { Store.check_writable()? }
+    fn lock_refresh(account: str) -> u64 fails { Error } {
+        let _ = entered_lock.try_send(())
+        Store.lock_refresh(account)?
+    }
+    fn unlock_refresh(handle: u64) { Store.unlock_refresh(handle) }
+    fn refresh_join(account: str, move sink: std.sync.Sink<Result<Token, Error>>) -> u64 {
+        let id = Store.refresh_join(account, move sink)
+        if id == 0u64 { let _ = follower_joined.try_send(()) }
+        id
+    }
+    fn refresh_finish(flight_id: u64, outcome: Result<Token, Error>) { Store.refresh_finish(flight_id, outcome) }
+    fn is_refresh_dead(account: str, rt: Secret) -> Option<str> { Store.is_refresh_dead(account, rt) }
+    fn mark_refresh_dead(account: str, rt: Secret, reason: str) { Store.mark_refresh_dead(account, rt, reason) }
+}
+
+priv fn run_cancellable_leader(
+    provider: Provider,
+    account: str,
+    cancel_leader: std.sync.WaitFlag,
+    leader_done: std.sync.WaitFlag,
+) needs { Store, http.Client, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let inner = fork { try token(provider, account) }
+        let _ = cancel_leader.wait_cancel(.Some(5_000_000_000u64))
+        std.tasks.Task.cancel(move inner)
+    }
+    leader_done.notify_all()
+}
+
 test "cancelled leader waiting on lock_refresh does not poison uncancelled follower" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
         let tmp = std.r#test.TempDir.with_prefix("blood-login-poison-")?
@@ -13,34 +59,31 @@ test "cancelled leader waiting on lock_refresh does not poison uncancelled follo
             json_reply(200u16, "{\"access_token\":\"recovered-by-follower\",\"refresh_token\":\"rt-2\",\"expires_in\":3600}"),
         ]) { srv =>
             let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
-            provide { FileStore(store_path) } {
+            let entered_ch = std.sync.Channel.new<()>(4u64)
+            defer std.sync.Channel.release(move entered_ch)
+            let joined_ch = std.sync.Channel.new<()>(4u64)
+            defer std.sync.Channel.release(move joined_ch)
+            provide { FileStore(store_path), SignalLockStore(move entered_ch.sink(), move joined_ch.sink()) } {
                 Store.save("acct", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
-                // Hold the cross-process refresh lock so leader blocks in lock_refresh BEFORE shielded HTTP.
+                // Hold the cross-process refresh lock so leader blocks in lock_refresh before shielded HTTP.
                 let hold_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_file), .ReadWriteCreateNoFollow, 0o600u32)?
                 defer unlock_and_close(move hold_fd)
                 std.sys.Fs.lock(hold_fd, .Exclusive)?
 
-                let leader_cancelled = std.sync.WaitFlag.new()
-                defer std.sync.WaitFlag.close(move leader_cancelled)
+                let cancel_leader = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move cancel_leader)
+                let leader_done = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move leader_done)
                 let follower_res: Result<Token, Error> = scope {
-                    // Leader enters first and blocks on lock_refresh; short timeout cancels ONLY the leader.
-                    let leader = fork {
-                        let _ = try {
-                            with_timeout(std.time.millis(80)) {
-                                try token(prov, "acct")
-                            }
-                        } catch {
-                            std.tasks.Timeout {} => Result<Token, Error>.Err(.Cancelled)
-                        }
-                        leader_cancelled.notify_all()
-                    }
-                    // Give leader a chance to join, then start uncancelled follower.
-                    let follower = fork {
-                        try token(prov, "acct")
-                    }
-                    let _ = leader_cancelled.wait_cancel(.Some(5_000_000_000u64))
+                    let leader_host = fork { run_cancellable_leader(prov, "acct", cancel_leader, leader_done) }
+                    assert (try entered_ch.recv()) is .Ok(_)
+                    let follower = fork { try token(prov, "acct") }
+                    assert (try joined_ch.recv()) is .Ok(_)
+                    // Cancel ONLY the leader's nested scope after the follower is deterministically parked on its flight.
+                    cancel_leader.notify_all()
+                    let _ = leader_done.wait_cancel(.Some(5_000_000_000u64))
                     std.sys.Fs.lock(hold_fd, .Unlock) ?? ()
-                    std.tasks.Task.join_ok(move leader)
+                    std.tasks.Task.join_ok(move leader_host)
                     std.tasks.Task.join_ok(move follower)
                 }
                 assert follower_res is .Ok(t) && t.access.reveal() == "recovered-by-follower"
@@ -63,7 +106,11 @@ test "renew coalescing onto a Proactive leader never returns the exact refused t
             json_reply(200u16, "{\"access_token\":\"tok-v3\",\"refresh_token\":\"rt-3\",\"expires_in\":3600}"),
         ]) { srv =>
             let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
-            provide { FileStore(store_path) } {
+            let entered_ch = std.sync.Channel.new<()>(4u64)
+            defer std.sync.Channel.release(move entered_ch)
+            let joined_ch = std.sync.Channel.new<()>(4u64)
+            defer std.sync.Channel.release(move joined_ch)
+            provide { FileStore(store_path), SignalLockStore(move entered_ch.sink(), move joined_ch.sink()) } {
                 Store.save("acct", Token { access: Secret.new("tok-v1"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
                 let hold_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_file), .ReadWriteCreateNoFollow, 0o600u32)?
                 defer unlock_and_close(move hold_fd)
@@ -72,16 +119,18 @@ test "renew coalescing onto a Proactive leader never returns the exact refused t
                 scope {
                     // Task 1 starts Proactive token() and blocks on lock_refresh.
                     let t1 = fork { try token(prov, "acct") }
+                    assert (try entered_ch.recv()) is .Ok(_)
                     // Meanwhile, store gets unexpired tok-v2 (from another process or sign-in).
                     let saved_ok = (try Store.save("acct", Token { access: Secret.new("tok-v2"), refresh: .Some(Secret.new("rt-2")), expires: .Some(future) })) is .Ok(_)
-                    // Task 2 calls renew(..., refused="tok-v2") while Task 1 is still leader.
+                    // Task 2 calls renew(..., refused="tok-v2") while Task 1 is deterministically leader.
                     let t2 = fork { try renew(prov, "acct", Secret.new("tok-v2")) }
+                    assert (try joined_ch.recv()) is .Ok(_)
                     std.sys.Fs.lock(hold_fd, .Unlock) ?? ()
                     let r1 = std.tasks.Task.join_ok(move t1)
                     let r2 = std.tasks.Task.join_ok(move t2)
                     assert saved_ok
                     assert r1 is .Ok(_)
-                    // Task 2 MUST NOT get back the refused "tok-v2"!
+                    // Task 2 must not receive the refused "tok-v2".
                     assert r2 is .Ok(tok2) && tok2.access.reveal() == "tok-v3"
                 }
             }
@@ -185,6 +234,72 @@ test "Store.check_writable fires with existing refresh lock without mutating 040
                 assert (std.sys.Fs.lstat(sp)?.mode & 0o777u16) == 0o400u16
             }
         }?
+
+        // A pre-planted non-regular lock file (FIFO) is refused by stat_fd.
+        let fifo_dir = std.r#test.TempDir.with_prefix("blood-login-fifo-")?
+        defer std.r#test.TempDir.close_quiet(move fifo_dir)
+        let fifo_store = fifo_dir.join("auth.json")?
+        let fifo_lock = "${fifo_store}.lock"
+        let mk = std.sys.command("mkfifo")
+        mk.args = [fifo_lock.clone()]
+        let mk_status = try std.sys.Process.run_status(mk)
+        if mk_status is .Ok(st) && st.status is .Code { code: 0u8 } {
+            provide { FileStore(fifo_store) } {
+                let res = try Store.save("x", Token { access: Secret.new("a") })
+                assert res is .Err(.Store { path, detail }) && path == fifo_store && detail.contains("regular file")
+            }
+        }
+    }
+}
+
+priv layer MinimalCustomStore(): Store {
+    let state: std.sync.Mutex<MemStoreState> = std.sync.Mutex.new(MemStoreState {})
+    defer close_mem_store(move state)
+
+    fn load(account: str) -> Option<Token> fails { Error } {
+        state.with { mut st =>
+            match st.entries.find_index({ e => e.0 == account }) {
+                .Some(i) => .Some(st.entries[i].1.clone())
+                .None => .None
+            }
+        }
+    }
+    fn save(account: str, token: Token) fails { Error } {
+        state.with { mut st =>
+            match st.entries.find_index({ e => e.0 == account }) {
+                .Some(i) => st.entries[i].1 = token.clone()
+                .None => st.entries.push((account.clone(), token.clone()))
+            }
+        }
+    }
+    fn remove(account: str) -> bool fails { Error } {
+        state.with { mut st =>
+            match st.entries.find_index({ e => e.0 == account }) {
+                .Some(i) => st.entries.try_remove(i) is .Some(_)
+                .None => false
+            }
+        }
+    }
+    fn list() -> Vec<AccountInfo> fails { Error } { [] }
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        state.with { mut st =>
+            let idx_opt = st.entries.find_index({ e => e.0 == account })
+            let cur: Option<Token> = match idx_opt { .Some(i) => .Some(st.entries[i].1.clone()), .None => .None }
+            match change(cur.clone()) {
+                .Keep => cur
+                .Save { token } => {
+                    match idx_opt {
+                        .Some(i) => st.entries[i].1 = token.clone()
+                        .None => st.entries.push((account.clone(), token.clone()))
+                    }
+                    .Some(token)
+                }
+                .Remove => {
+                    if idx_opt is .Some(i) { let _ = st.entries.try_remove(i) }
+                    .None
+                }
+            }
+        }
     }
 }
 
@@ -226,6 +341,36 @@ test "MemoryStore and CoordinatedStore provide single-flight coalescing, and wri
                     assert r2 is .Ok(b) && b.access.reveal() == "mem-new"
                 }
                 assert srv.request_count() == 1u64
+            }
+        }?
+
+        // CoordinatedStore wraps a 5-method custom Store with single-flight coalescing, failure sharing, and dead-rt tracking.
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"coord-new\",\"refresh_token\":\"rt-c2\",\"expires_in\":3600}" },
+            json_reply(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"token revoked\"}"),
+            json_reply(200u16, "{\"access_token\":\"coord-revived\",\"refresh_token\":\"rt-c4\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MinimalCustomStore(), CoordinatedStore() } {
+                Store.save("c", Token { access: Secret.new("c-old"), refresh: .Some(Secret.new("rt-c1")), expires: .Some(expired) })?
+                scope {
+                    let t1 = fork { try token(prov, "c") }
+                    let t2 = fork { try token(prov, "c") }
+                    let arrived = srv.wait_requests(1u64)
+                    srv.release()
+                    assert arrived
+                    assert std.tasks.Task.join_ok(move t1) is .Ok(a) && a.access.reveal() == "coord-new"
+                    assert std.tasks.Task.join_ok(move t2) is .Ok(b) && b.access.reveal() == "coord-new"
+                }
+                assert srv.request_count() == 1u64
+                // Dead-rt cached with description, then cleared on save.
+                Store.save("d", Token { access: Secret.new("d-old"), refresh: .Some(Secret.new("rt-dead")), expires: .Some(expired) })?
+                let d1 = try token(prov, "d")
+                let d2 = try token(prov, "d")
+                assert d1 is .Err(.LoginNeeded { account: "d", reason }) && reason.contains("token revoked")
+                assert d2 == d1 && srv.request_count() == 2u64
+                Store.save("d", Token { access: Secret.new("d-old2"), refresh: .Some(Secret.new("rt-dead")), expires: .Some(expired) })?
+                assert token(prov, "d")?.access.reveal() == "coord-revived"
             }
         }?
 

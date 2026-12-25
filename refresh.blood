@@ -153,6 +153,14 @@ priv fn execute_and_save_refresh(
     let refreshed = match move refreshed_res {
         .Ok(tok) => move tok
         .Err(raw_err) => {
+            // Check whether a concurrent sign-in or sign-out replaced the record before marking the old refresh token dead.
+            if (try Store.load(account)) is .Ok(latest_opt) {
+                match latest_opt {
+                    .None => fail Error.LoginNeeded { account: account.clone(), reason: "signed out during refresh" }
+                    .Some(latest) if latest != replaced_tok => return latest
+                    .Some(_) => ()
+                }
+            }
             let err = match move raw_err {
                 .OAuth { code, description, status } => {
                     if is_login_needed_code(provider, code) {
@@ -164,14 +172,6 @@ priv fn execute_and_save_refresh(
                     }
                 }
                 other => move other
-            }
-            // Signing in or out during a failing refresh still counts for more than the refresh.
-            if (try Store.load(account)) is .Ok(latest_opt) {
-                match latest_opt {
-                    .None => fail Error.LoginNeeded { account: account.clone(), reason: "signed out during refresh" }
-                    .Some(latest) if latest != replaced_tok => return latest
-                    .Some(_) => ()
-                }
             }
             fail err
         }

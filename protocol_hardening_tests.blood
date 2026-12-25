@@ -29,6 +29,11 @@ test "server-echoed secrets are redacted from Error.OAuth, Error.LoginNeeded, an
             let r1 = try refresh_token_request(prov, Secret.new(rt_sec))
             assert r1 is .Err(e1) && !std.text.show(e1).contains(rt_sec) && !std.text.show(e1).contains(cs_sec) && std.text.show(e1).contains("<secret>")
 
+            // Percent-encoded and form-encoded echoes of secrets are redacted too.
+            let enc_echo = "form=${percent_form(rt_sec)} comp=${percent_component(cs_sec)}"
+            let cleaned_echo = redact_text(enc_echo, [rt_sec.clone(), cs_sec.clone()])
+            assert !cleaned_echo.contains(percent_form(rt_sec)) && !cleaned_echo.contains(percent_component(cs_sec)) && cleaned_echo.contains("<secret>")
+
             let tmp = std.r#test.TempDir.with_prefix("blood-login-redact-")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let sp = tmp.join("auth.json")?

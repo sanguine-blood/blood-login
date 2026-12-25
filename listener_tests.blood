@@ -176,14 +176,18 @@ test "callback listener ends on matching-state error, RFC 9207 issuer mismatch, 
         let w4 = std.sync.Channel.unbounded<Result<Secret, Error>>()
         defer std.sync.Channel.release(move w4)
         defer callback_close(move l4)
-        let cancel_res = try {
+        let inner_cancel = std.sync.Mutex.new<Option<Result<Secret, Error>>>(.None)
+        defer { let _ = std.sync.Mutex.into_inner(move inner_cancel) }
+        let timed_out = try {
             with_timeout(std.time.millis(60)) {
-                try callback_wait(l4, "st-cancel", "", "App", 30_000u64, w4)
+                let r = try callback_wait(l4, "st-cancel", "", "App", 30_000u64, w4)
+                record_secret_res(inner_cancel, move r)
+                false
             }
         } catch {
-            std.tasks.Timeout {} => Result<Secret, Error>.Err(.Cancelled)
+            std.tasks.Timeout {} => true
         }
-        assert cancel_res is .Err(.Cancelled)
+        assert timed_out && inner_cancel.with { mut o => o is .Some(.Err(.Cancelled)) }
     }
 }
 

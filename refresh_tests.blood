@@ -327,17 +327,21 @@ test "cancelled refresh finishes and saves token, cancelled follower returns at 
                 scope {
                     let leader = fork { try token(prov, "follow-cancel") }
                     let arrived = srv.wait_requests(1u64)
-                    let follower_res = try {
+                    let inner_follow = std.sync.Mutex.new<Option<Result<Token, Error>>>(.None)
+                    defer { let _ = std.sync.Mutex.into_inner(move inner_follow) }
+                    let timed_out = try {
                         with_timeout(std.time.millis(60)) {
-                            try token(prov, "follow-cancel")
+                            let r = try token(prov, "follow-cancel")
+                            record_token_res(inner_follow, move r)
+                            false
                         }
                     } catch {
-                        std.tasks.Timeout {} => Result<Token, Error>.Err(.Cancelled)
+                        std.tasks.Timeout {} => true
                     }
                     srv.release()
                     let lres = std.tasks.Task.join_ok(move leader)
-                    assert arrived
-                    assert follower_res is .Err(.Cancelled)
+                    assert arrived && timed_out
+                    assert inner_follow.with { mut o => o is .Some(.Err(.Cancelled)) }
                     assert lres is .Ok(t) && t.access.reveal() == "leader-done"
                 }
             }
