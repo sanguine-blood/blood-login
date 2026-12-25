@@ -1,0 +1,311 @@
+/// Reusable scripted loopback HTTP server for all login tests.
+namespace login
+
+/// A single HTTP request captured by the scripted loopback server.
+@derive(std.Eq, std.Show)
+struct CapturedRequest {
+    method: str
+    target: str
+    headers: Vec<(str, str)>
+    body: str
+}
+
+fn CapturedRequest.header(req: CapturedRequest, name: str) -> Option<str> {
+    for h in req.headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+fn CapturedRequest.form_param(req: CapturedRequest, wanted: str) -> Option<str> {
+    for part in req.body.split("&") {
+        if part.is_empty() { continue }
+        let .Ok(pair) = (try part.split_once("=")) else { continue }
+        let k = ""
+        std.enc.push_percent_decode_form_lossy(mut k, pair.before)
+        if k == wanted {
+            let v = ""
+            std.enc.push_percent_decode_form_lossy(mut v, pair.after)
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// One scripted response played by `ScriptedServer` for an incoming request.
+priv enum ScriptedReply {
+    /// Sends `status`, optional `extra_headers`, and `body` with `Content-Length` and `Connection: close`.
+    Response { status: u16, headers: Vec<(str, str)> = [], body: str = "" },
+    /// Waits on the server's release channel before sending `Response`.
+    Held { status: u16, headers: Vec<(str, str)> = [], body: str = "" },
+    /// Reads the request and holds the connection open until the test releases or cancels the server.
+    Hang,
+    /// Closes the connection immediately without sending a response.
+    Drop,
+}
+
+priv fn json_reply(status: u16, body: str) -> ScriptedReply {
+    .Response {
+        status,
+        headers: [("Content-Type", "application/json")],
+        body: body.clone(),
+    }
+}
+
+priv fn redirect_reply(location: str) -> ScriptedReply {
+    .Response {
+        status: 302u16,
+        headers: [("Location", location.clone())],
+        body: "",
+    }
+}
+
+priv struct ServerState {
+    priv replies: Vec<ScriptedReply>
+    priv next_reply: u64 = 0u64
+    priv requests: Vec<CapturedRequest> = []
+    priv connections: u64 = 0u64
+}
+
+/// Handle passed to the test body running against a scripted loopback server.
+@derive(Copy)
+struct ScriptedServer {
+    port: u16
+    state: view std.sync.Mutex<ServerState>
+    gate: view std.sync.Channel<bool>
+    arrived: view std.sync.Channel<u64>
+}
+
+fn ScriptedServer.url(srv: ScriptedServer, path: str) -> str {
+    "http://127.0.0.1:${srv.port}$path"
+}
+
+fn ScriptedServer.requests(srv: ScriptedServer) -> Vec<CapturedRequest> {
+    srv.state.with { mut st => st.requests.clone() }
+}
+
+fn ScriptedServer.request_count(srv: ScriptedServer) -> u64 {
+    srv.state.with { mut st => st.requests.len() }
+}
+
+fn ScriptedServer.release(srv: ScriptedServer) {
+    let _ = srv.gate.try_send(true)
+}
+
+/// Waits until the server has received at least `n` requests (event-driven, no polling).
+fn ScriptedServer.wait_requests(srv: ScriptedServer, n: u64) -> bool {
+    loop {
+        if srv.request_count() >= n { return true }
+        let .Ok(_) = (try srv.arrived.recv()) else { return false }
+    }
+}
+
+priv fn local_http_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+}
+
+priv const SERVER_LIMIT_NS: u64 = 15_000_000_000u64
+
+priv fn srv_slot_close(move slot: std.sync.IoSlot) needs { std.sys.Poll } {
+    let _ = try std.sync.IoSlot.close(move slot)
+}
+
+priv fn srv_fd_close(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.close(move fd)
+}
+
+priv fn srv_ready(fd: std.os.Fd, want: std.sys.InterestFlag) -> bool needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    defer srv_slot_close(move slot)
+    try {
+        let src = slot.io(fd.borrow(), std.sys.Interest.of(want))?
+        std.sync.wait_any(mut slot, [src], .Some(std.sync.wait_clock_ns() + SERVER_LIMIT_NS))? is .Some
+    } catch {
+        std.sys.IoError { .. } | std.tasks.Cancelled {} => false
+    }
+}
+
+priv fn srv_send_all(conn: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(bytes)
+    let at: u64 = 0u64
+    while at < tx.len() {
+        if !srv_ready(conn, .Writable) { return false }
+        let n = std.sys.Net.send_from(conn, tx, at) ?? return false
+        if n == 0u64 { return false }
+        at += n
+    }
+    true
+}
+
+priv fn srv_read_request(conn: std.os.Fd) -> Option<CapturedRequest> needs { std.sys.Net, std.sys.Poll } {
+    let input = std.bytes.Bytes.new()
+    let head_end: u64 = loop {
+        let at = std.bytes.find(input, 0u64, input.len(), b"\r\n\r\n")
+        if at < input.len() { break at + 4u64 }
+        if input.len() > 262_144u64 { return .None }
+        if !srv_ready(conn, .Readable) { return .None }
+        let n = std.sys.Net.recv_upto(conn, mut input, 65_536u64) ?? return .None
+        if n == 0u64 { return .None }
+    }
+    let head_str = std.text.from_utf8_lossy(input.view_of()[0u64..head_end])
+    let lines = head_str.split("\r\n")
+    if lines.is_empty() { return .None }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2u64 { return .None }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let headers: Vec<(str, str)> = []
+    let content_len: u64 = 0u64
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let .Ok(kv) = (try line.split_once(":")) else { continue }
+        let k = kv.before.trim()
+        let v = kv.after.trim()
+        if std.text.eq_ignore_ascii_case(k, "Content-Length") {
+            content_len = std.num.parse_u64(v) ?? 0u64
+        }
+        headers.push((k, v))
+    }
+    while input.len() < head_end + content_len {
+        if !srv_ready(conn, .Readable) { return .None }
+        let n = std.sys.Net.recv_upto(conn, mut input, 65_536u64) ?? return .None
+        if n == 0u64 { break }
+    }
+    let body_end = std.num.min<u64>(input.len(), head_end + content_len)
+    let body = std.text.from_utf8_lossy(input.view_of()[head_end..body_end])
+    .Some(CapturedRequest { method, target, headers, body })
+}
+
+priv fn srv_format_response(status: u16, headers: [(str, str)], body: str) -> str {
+    let reason = http.reason(status)
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_str(" ")
+    out.push_str(if reason.is_empty() { "OK" } else { reason })
+    out.push_str("\r\n")
+    for h in headers {
+        out.push_str(h.0)
+        out.push_str(": ")
+        out.push_str(h.1)
+        out.push_str("\r\n")
+    }
+    out.push_str("Content-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_str(body)
+    out.to_str() ?? ""
+}
+
+priv fn srv_handle_conn(
+    move conn: std.os.Fd,
+    state: std.sync.Mutex<ServerState>,
+    gate: std.sync.Channel<bool>,
+    arrived: std.sync.Channel<u64>,
+) needs { std.sys.Net, std.sys.Poll } {
+    defer srv_fd_close(move conn)
+    let .Some(req) = srv_read_request(conn) else { return }
+    let (reply, count) = state.with { mut st =>
+        st.requests.push(req)
+        let idx = st.next_reply
+        let r = if idx < st.replies.len() {
+            st.next_reply += 1u64
+            st.replies[idx].clone()
+        } else {
+            ScriptedReply.Response { status: 500u16, headers: [], body: "{\"error\":\"unexpected_request\"}" }
+        }
+        (r, st.requests.len())
+    }
+    let _ = arrived.try_send(count)
+    match reply {
+        .Response { status, headers, body } => {
+            let wire = srv_format_response(status, headers.view_of(), body)
+            let _ = srv_send_all(conn, std.bytes.of_str(wire))
+        }
+        .Held { status, headers, body } => {
+            if (try gate.recv()) is .Ok(_) {
+                let wire = srv_format_response(status, headers.view_of(), body)
+                let _ = srv_send_all(conn, std.bytes.of_str(wire))
+            }
+        }
+        .Hang => {
+            let _ = try gate.recv()
+        }
+        .Drop => ()
+    }
+}
+
+priv fn srv_loop(
+    move listener: std.os.Fd,
+    state: std.sync.Mutex<ServerState>,
+    gate: std.sync.Channel<bool>,
+    arrived: std.sync.Channel<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    defer srv_fd_close(move listener)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            if !srv_ready(listener, .Readable) { break }
+            let .Ok(conn) = (try std.sys.Net.accept_nonblocking(listener)) else { continue }
+            state.with { mut st => st.connections += 1u64 }
+            let raw = std.os.into_raw(move conn)
+            workers.push_linear(fork { srv_handle_conn(std.os.from_raw(raw), state, gate, arrived) })
+        }
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Runs `body` against a scripted loopback HTTP server on `127.0.0.1:0` that serves `replies` in arrival order.
+@inline
+priv fn with_scripted_server<R>(
+    replies: Vec<ScriptedReply>,
+    body: ScriptedServer -> R fails E,
+) -> R needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, E } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p
+        .Err(e) => {
+            srv_fd_close(move listener)
+            fail e
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let raw = std.os.into_raw(move listener)
+    let state = std.sync.Mutex.new(ServerState { replies: replies.clone() })
+    defer std.sync.Mutex.into_inner(move state)
+    let gate = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(move gate)
+    let arrived = std.sync.Channel.unbounded<u64>()
+    defer std.sync.Channel.release(move arrived)
+    scope {
+        let server = fork { srv_loop(std.os.from_raw(raw), state, gate, arrived) }
+        defer {
+            std.sync.Channel.close(gate)
+            std.tasks.Task.cancel(move server)
+        }
+        body(ScriptedServer { port, state, gate, arrived })?
+    }
+}
+
+test "scripted loopback server captures requests and serves replies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([json_reply(200u16, "{\"ok\":true}")]) { srv =>
+            let req = http.ClientRequest.post(srv.url("/token"))
+                .with_header("Accept", "application/json")?
+                .with_text_body("grant_type=test")
+            let resp = http.Client.execute(req)?
+            assert srv.wait_requests(1u64)
+            assert resp.status == 200u16
+            assert resp.text()? == "{\"ok\":true}"
+            let reqs = srv.requests()
+            assert reqs.len() == 1u64
+            assert reqs[0].method == "POST"
+            assert reqs[0].target == "/token"
+            assert reqs[0].form_param("grant_type") == .Some("test")
+        }?
+    }
+}

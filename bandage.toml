@@ -1,0 +1,2 @@
+# Its users are in other repositories.
+public_packages = ["login"]

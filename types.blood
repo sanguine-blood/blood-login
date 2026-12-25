@@ -1,0 +1,267 @@
+/// Core data types and errors for OAuth login.
+namespace login
+
+/// Default leeway before token expiry at which `token` refreshes proactively (60 seconds).
+pub const REFRESH_LEEWAY_SECS: i64 = 60i64
+
+/// Default timeout for token, device, and revocation requests (20 seconds).
+pub const DEFAULT_TOKEN_TIMEOUT_MS: u64 = 20_000u64
+
+/// Maximum accepted response body from token, device, revocation, or discovery endpoints (1 MiB).
+pub const MAX_ENDPOINT_RESPONSE_BYTES: u64 = 1_048_576u64
+
+/// A secret text value such as a token, authorization code, PKCE verifier, or client secret.
+/// `Show` always prints `<secret>`, equality runs in constant time, and `reveal()` returns the text.
+pub struct Secret {
+    priv value: str
+}
+
+/// Wraps `value` in a `Secret`.
+pub fn Secret.new(value: str) -> Secret {
+    Secret { value: value.clone() }
+}
+
+/// Returns an empty `Secret`.
+pub fn Secret.empty() -> Secret {
+    Secret { value: "" }
+}
+
+/// Returns `true` when `s` holds no bytes.
+pub fn Secret.is_empty(s: Secret) -> bool {
+    s.value.is_empty()
+}
+
+/// Returns the underlying secret text.
+pub fn Secret.reveal(s: Secret) -> str {
+    s.value.clone()
+}
+
+/// Constant-time equality over the secret bytes.
+impl std.Eq for Secret {
+    fn eq(a: Secret, b: Secret) -> bool {
+        std.crypto.ct_eq(a.value, b.value)
+    }
+}
+
+/// Always prints `<secret>` so secrets never appear in logs or errors.
+impl std.Show for Secret {
+    fn show(_s: Secret, mut out: str) {
+        out.push("<secret>")
+    }
+}
+
+/// Where `client_secret` is sent on token, device, and revocation requests.
+@derive(std.Eq, std.Show, Copy)
+pub enum SecretIn {
+    /// Sent as `client_id` and `client_secret` form fields in the request body.
+    Body,
+    /// Sent in an HTTP `Authorization: Basic` header per RFC 6749 section 2.3.1.
+    Basic,
+}
+
+/// Host used in the loopback redirect URI for browser login.
+@derive(std.Eq, std.Show, Copy)
+pub enum RedirectHost {
+    /// Binds `127.0.0.1` and uses `http://127.0.0.1:<port><path>`.
+    Ip,
+    /// Binds both `127.0.0.1` and `::1` and uses `http://localhost:<port><path>`.
+    Localhost,
+}
+
+/// Loopback redirect settings for the browser authorization code flow.
+@derive(std.Eq, std.Show)
+pub struct Redirect {
+    pub host: RedirectHost = .Ip
+    pub ports: Vec<u16> = []
+    pub path: str = "/callback"
+}
+
+/// OAuth 2.0 provider configuration.
+@derive(std.Eq, std.Show)
+pub struct Provider {
+    pub authorize_url: str = ""
+    pub token_url: str
+    pub device_url: str = ""
+    pub revoke_url: str = ""
+    pub issuer: str = ""
+    pub client_id: str
+    pub client_secret: Option<Secret> = .None
+    pub secret_in: SecretIn = .Body
+    pub scopes: Vec<str> = []
+    pub redirect: Redirect = Redirect {}
+    pub authorize_params: Vec<(str, str)> = []
+    pub token_params: Vec<(str, str)> = []
+    pub login_needed: Vec<str> = ["invalid_grant"]
+}
+
+/// OAuth token bundle returned by login and refresh operations.
+/// `id` is returned when issued by the server and is never written to the store.
+@derive(std.Eq, std.Show)
+pub struct Token {
+    pub access: Secret
+    pub refresh: Option<Secret> = .None
+    pub id: Option<Secret> = .None
+    pub kind: str = "Bearer"
+    pub scopes: Vec<str> = []
+    pub expires: Option<std.time.Timestamp> = .None
+}
+
+/// Public summary of a stored account returned by `Store.list`. Contains no secrets.
+@derive(std.Eq, std.Show)
+pub struct AccountInfo {
+    pub name: str
+    pub expires: Option<std.time.Timestamp> = .None
+    pub scopes: Vec<str> = []
+    pub has_refresh: bool = false
+}
+
+/// Decision returned by the callback of `Store.update`.
+@derive(std.Eq, std.Show)
+pub enum StoreAction {
+    /// Leave the store untouched.
+    Keep,
+    /// Write `token` for the account.
+    Save { token: Token },
+    /// Remove the account's record if present.
+    Remove,
+}
+
+/// Error returned by login, discovery, refresh, logout, and store operations.
+@derive(std.Eq)
+pub enum Error {
+    /// The account must sign in again.
+    LoginNeeded { account: str, reason: str },
+    /// Invalid provider, redirect, or layer configuration.
+    InvalidConfig { detail: str },
+    /// None of the configured callback ports could be bound.
+    BindFailed { ports: Vec<u16>, detail: str },
+    /// A deadline expired before the server or user answered.
+    TimedOut { detail: str },
+    /// The enclosing task scope was cancelled.
+    Cancelled,
+    /// Authorization was denied by the user or server.
+    Denied { code: str, description: str },
+    /// The device authorization code expired before login completed.
+    Expired,
+    /// The OAuth endpoint returned a structured error code.
+    OAuth { code: str, description: str, status: u16 },
+    /// An HTTP transport, redirect, size-limit, or status error occurred.
+    Http { detail: str },
+    /// The server response or callback URL violated the protocol.
+    Protocol { detail: str },
+    /// The token store could not be read, parsed, locked, or written.
+    Store { path: str, detail: str },
+    /// The local record was removed, but token revocation at the server failed.
+    RevokeFailed { detail: str },
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut s: str) {
+        match e {
+            .LoginNeeded { account, reason } => {
+                s.push("login needed for account '")
+                s.push(sanitize_text(account))
+                s.push("'")
+                if !reason.is_empty() {
+                    s.push(": ")
+                    s.push(sanitize_text(reason))
+                }
+            }
+            .InvalidConfig { detail } => {
+                s.push("invalid configuration: ")
+                s.push(sanitize_text(detail))
+            }
+            .BindFailed { ports, detail } => {
+                s.push("failed to bind callback listener")
+                if !ports.is_empty() {
+                    s.push(" on ports [")
+                    for i in 0..ports.len() {
+                        if i > 0 { s.push(", ") }
+                        std.text.push_u64(mut s, ports[i].to_u64())
+                    }
+                    s.push("]")
+                }
+                if !detail.is_empty() {
+                    s.push(": ")
+                    s.push(sanitize_text(detail))
+                }
+            }
+            .TimedOut { detail } => {
+                s.push("timed out: ")
+                s.push(sanitize_text(detail))
+            }
+            .Cancelled => s.push("cancelled"),
+            .Denied { code, description } => {
+                s.push("authorization denied (")
+                s.push(sanitize_text(code))
+                s.push(")")
+                if !description.is_empty() {
+                    s.push(": ")
+                    s.push(sanitize_text(description))
+                }
+            }
+            .Expired => s.push("device authorization expired"),
+            .OAuth { code, description, status } => {
+                s.push("oauth error ")
+                s.push(sanitize_text(code))
+                if status > 0u16 {
+                    s.push(" (HTTP ")
+                    std.text.push_u64(mut s, status.to_u64())
+                    s.push(")")
+                }
+                if !description.is_empty() {
+                    s.push(": ")
+                    s.push(sanitize_text(description))
+                }
+            }
+            .Http { detail } => {
+                s.push("http error: ")
+                s.push(sanitize_text(detail))
+            }
+            .Protocol { detail } => {
+                s.push("protocol error: ")
+                s.push(sanitize_text(detail))
+            }
+            .Store { path, detail } => {
+                s.push("store error (")
+                s.push(sanitize_text(path))
+                s.push("): ")
+                s.push(sanitize_text(detail))
+            }
+            .RevokeFailed { detail } => {
+                s.push("local login removed, but revocation failed: ")
+                s.push(sanitize_text(detail))
+            }
+        }
+    }
+}
+
+/// Removes ASCII control characters (0x00..0x1F, 0x7F) and Unicode C1 control characters (U+0080..U+009F) so untrusted text cannot inject terminal escapes or newlines.
+priv fn sanitize_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for ch in text.chars() {
+        if ch < 0x20u32 || ch == 0x7Fu32 || (ch >= 0x80u32 && ch <= 0x9Fu32) {
+            continue
+        }
+        push_utf8_char(mut out, ch)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_utf8_char(mut out: std.bytes.Bytes, ch: u32) {
+    if ch < 0x80u32 {
+        out.push_byte(ch.to_u8())
+    } else if ch < 0x800u32 {
+        out.push_byte((0xC0u32 | (ch >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    } else if ch < 0x10000u32 {
+        out.push_byte((0xE0u32 | (ch >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (ch >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((ch >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    }
+}

@@ -1,0 +1,506 @@
+/// OAuth 2.0 protocol helpers: PKCE, state, URL checks, authorization URL, form encoding, and token requests.
+namespace login
+
+/// RFC 7636 PKCE verifier and S256 challenge pair. `Show` prints `<secret>` for `verifier`.
+@derive(std.Eq, std.Show)
+pub struct Pkce {
+    pub verifier: Secret
+    pub challenge: str
+}
+
+/// Computes the RFC 7636 S256 challenge (`BASE64URL-NOPAD(SHA256(verifier))`).
+pub fn pkce_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(verifier)
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+/// Generates a fresh 256-bit PKCE verifier (43 base64url characters) and its S256 challenge.
+pub fn generate_pkce() -> Pkce needs { std.sys.Random } fails { Error } {
+    let raw_res = try std.sys.Random.bytes(32u64)
+    let .Ok(raw) = move raw_res else {
+        fail Error.Protocol { detail: "random generator failed creating PKCE verifier" }
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    let verifier = std.enc.base64_str(raw.view_of(), .UrlNoPad)
+    defer std.text.zeroize(mut verifier)
+    let challenge = pkce_challenge(verifier)
+    Pkce { verifier: Secret.new(verifier), challenge }
+}
+
+/// Generates a fresh random `state` token with 192 bits of entropy (32 base64url characters).
+pub fn generate_state() -> str needs { std.sys.Random } fails { Error } {
+    let raw_res = try std.sys.Random.bytes(24u64)
+    let .Ok(raw) = move raw_res else {
+        fail Error.Protocol { detail: "random generator failed creating OAuth state" }
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+/// Returns `true` when `host` is a strict loopback address (`localhost`, `127.0.0.0/8`, or `::1`).
+priv fn is_loopback_host(host: str) -> bool {
+    if std.text.eq_ignore_ascii_case(host, "localhost") { return true }
+    if host == "::1" || host == "[::1]" { return true }
+    is_ipv4_loopback(host)
+}
+
+priv fn is_ipv4_loopback(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4u64 { return false }
+    let first: u64 = 0u64
+    for i in 0u64..4u64 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 3u64 { return false }
+        for j in 0u64..p.len() {
+            let b = p.byte(j)
+            if b < '0' || b > '9' { return false }
+        }
+        let parsed_n: Option<u64> = try std.num.parse_u64(p)
+        let .Some(n) = parsed_n else { return false }
+        if n > 255u64 { return false }
+        if i == 0u64 { first = n }
+    }
+    first == 127u64
+}
+
+/// Validates that `url` is well-formed and uses `https`, or `http` strictly on a loopback host.
+priv fn validate_url(url: str, field: str) -> http.Url fails { Error } {
+    if url.is_empty() {
+        fail Error.InvalidConfig { detail: "$field must not be empty" }
+    }
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            fail Error.InvalidConfig { detail: "$field contains invalid characters" }
+        }
+    }
+    let parsed = match try http.parse_url(url) {
+        .Ok(u) => move u
+        .Err(_) => fail Error.InvalidConfig { detail: "$field is not a valid URL" }
+    }
+    if parsed.host.is_empty() {
+        fail Error.InvalidConfig { detail: "$field has an empty host" }
+    }
+    match parsed.scheme {
+        .Https => parsed
+        .Http => {
+            if is_loopback_host(parsed.host) {
+                parsed
+            } else {
+                fail Error.InvalidConfig { detail: "$field must use https (http is allowed only for loopback addresses)" }
+            }
+        }
+    }
+}
+
+priv fn validate_provider_urls(provider: Provider) fails { Error } {
+    if provider.client_id.is_empty() {
+        fail Error.InvalidConfig { detail: "client_id must not be empty" }
+    }
+    let _ = validate_url(provider.token_url, "token_url")?
+    if !provider.authorize_url.is_empty() {
+        let _ = validate_url(provider.authorize_url, "authorize_url")?
+    }
+    if !provider.device_url.is_empty() {
+        let _ = validate_url(provider.device_url, "device_url")?
+    }
+    if !provider.revoke_url.is_empty() {
+        let _ = validate_url(provider.revoke_url, "revoke_url")?
+    }
+    if !provider.issuer.is_empty() {
+        let _ = validate_url(provider.issuer, "issuer")?
+    }
+}
+
+priv fn percent_component(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+priv fn percent_form(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Form)
+    out
+}
+
+/// Encodes `pairs` as `application/x-www-form-urlencoded`.
+priv fn form_encode(pairs: [(str, str)]) -> str {
+    let out = ""
+    for i in 0u64..pairs.len() {
+        if i > 0u64 { out.push("&") }
+        std.enc.push_percent(mut out, pairs[i].0, .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, pairs[i].1, .Form)
+    }
+    out
+}
+
+/// Builds the browser authorization URL with PKCE S256, `state`, scopes, and `authorize_params`.
+pub fn authorize_url(provider: Provider, redirect_uri: str, pkce: Pkce, state: str) -> str fails { Error } {
+    validate_provider_urls(provider)?
+    if provider.authorize_url.is_empty() {
+        fail Error.InvalidConfig { detail: "authorize_url must not be empty" }
+    }
+    if redirect_uri.is_empty() {
+        fail Error.InvalidConfig { detail: "redirect_uri must not be empty" }
+    }
+    if state.is_empty() {
+        fail Error.InvalidConfig { detail: "state must not be empty" }
+    }
+    let out = provider.authorize_url.clone()
+    let joint = if !out.contains("?") {
+        "?"
+    } else if out.ends_with("?") || out.ends_with("&") {
+        ""
+    } else {
+        "&"
+    }
+    out.push(joint)
+    out.push("response_type=code&client_id=")
+    out.push(percent_component(provider.client_id))
+    out.push("&redirect_uri=")
+    out.push(percent_component(redirect_uri))
+    if !provider.scopes.is_empty() {
+        let joined = std.text.join(provider.scopes, " ")
+        out.push("&scope=")
+        out.push(percent_component(joined))
+    }
+    out.push("&code_challenge=")
+    out.push(percent_component(pkce.challenge))
+    out.push("&code_challenge_method=S256&state=")
+    out.push(percent_component(state))
+    for p in provider.authorize_params {
+        out.push("&")
+        out.push(percent_component(p.0))
+        out.push("=")
+        out.push(percent_component(p.1))
+    }
+    out
+}
+
+priv fn endpoint_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    let total = if timeout_ms > 0u64 { timeout_ms } else { DEFAULT_TOKEN_TIMEOUT_MS }
+    let conn = std.num.min<u64>(10_000u64, total)
+    http.ClientTimeout {
+        connect_ms: conn,
+        headers_ms: total,
+        total_ms: total,
+        idle_ms: total,
+    }
+}
+
+priv fn map_client_error(err: http.ClientError, context: str) -> Error {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Cancelled => Error.Cancelled
+            .Timeout { .. } => Error.TimedOut { detail: "$context timed out" }
+            .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } =>
+                Error.Http { detail: "$context redirect refused" }
+            .InvalidUrl { detail } => Error.InvalidConfig { detail: sanitize_text(detail) }
+            .InvalidHeader { .. } => Error.InvalidConfig { detail: "$context had invalid header" }
+            .Insecure => Error.InvalidConfig { detail: "$context requires https" }
+            .Connect { detail } => Error.Http { detail: "$context connect failed: ${sanitize_text(detail)}" }
+            .Dns { host, detail } => Error.Http { detail: "$context dns failed for ${sanitize_text(host)}: ${sanitize_text(detail)}" }
+            .Tls { detail, .. } => Error.Http { detail: "$context tls failed: ${sanitize_text(detail)}" }
+            .Transport { detail } => Error.Http { detail: "$context transport failed: ${sanitize_text(detail)}" }
+            .BodyRead { detail } => Error.Http { detail: "$context body read failed: ${sanitize_text(detail)}" }
+        }
+        .Response { status, kind, .. } => match kind {
+            .BodyTooLarge { max, .. } => Error.Http { detail: "$context response exceeded $max bytes" }
+            .Status => Error.Http { detail: "$context returned HTTP $status" }
+            .Decode { detail } => Error.Protocol { detail: "$context decode failed: ${sanitize_text(detail)}" }
+            .Malformed { detail } => Error.Protocol { detail: "$context malformed response: ${sanitize_text(detail)}" }
+        }
+    }
+}
+
+/// Sends a form-encoded POST to `url` with `Connection: close`, `Accept: application/json`, 1 MiB cap, and no redirects.
+priv fn post_form(
+    url: str,
+    provider: Provider,
+    pairs: [(str, str)],
+    timeout_ms: u64,
+    context: str,
+) -> (u16, str) needs { http.Client } fails { Error } {
+    let _ = validate_url(url, context)?
+    if provider.client_id.is_empty() {
+        fail Error.InvalidConfig { detail: "client_id must not be empty" }
+    }
+    let form_pairs: Vec<(str, str)> = []
+    for p in pairs {
+        form_pairs.push((p.0.clone(), p.1.clone()))
+    }
+    let basic_header: Option<str> = match provider.client_secret {
+        .Some(sec) => match provider.secret_in {
+            .Basic => {
+                // RFC 6749 section 2.3.1: form-url-encode id and secret before joining with ':' and Base64.
+                let enc_id = percent_form(provider.client_id)
+                let raw_sec = sec.reveal()
+                defer std.text.zeroize(mut raw_sec)
+                let enc_sec = percent_form(raw_sec)
+                defer std.text.zeroize(mut enc_sec)
+                let joined = "${enc_id}:${enc_sec}"
+                defer std.text.zeroize(mut joined)
+                let b64 = std.enc.base64_str(std.bytes.of_str(joined).view_of(), .Standard)
+                defer std.text.zeroize(mut b64)
+                .Some("Basic $b64")
+            }
+            .Body => {
+                form_pairs.push(("client_id", provider.client_id.clone()))
+                form_pairs.push(("client_secret", sec.reveal()))
+                .None
+            }
+        }
+        .None => {
+            form_pairs.push(("client_id", provider.client_id.clone()))
+            .None
+        }
+    }
+    let body = form_encode(form_pairs.view_of())
+    defer std.text.zeroize(mut body)
+    let req = match try {
+        let r = http.ClientRequest.post(url)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_header("Accept", "application/json")?
+            .with_header("Connection", "close")?
+            .with_text_body(body)
+            .with_timeout(endpoint_timeout(timeout_ms))
+            .with_max_response_bytes(MAX_ENDPOINT_RESPONSE_BYTES)
+        if basic_header is .Some(auth) {
+            r.with_header("Authorization", auth)?
+        } else {
+            r
+        }
+    } {
+        .Ok(r) => move r
+        .Err(_) => fail Error.InvalidConfig { detail: "failed to construct $context request headers" }
+    }
+    if move basic_header is .Some(auth) {
+        std.text.zeroize(mut auth)
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => move r
+        .Err(e) => fail map_client_error(e, context)
+    }
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        fail Error.Http { detail: "$context redirect refused (HTTP ${resp.status})" }
+    }
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
+    (resp.status, text)
+}
+
+priv fn json_obj_get(keys: [str], values: [std.json.Value], wanted: str) -> Option<std.json.Value> {
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0u64..n {
+        if keys[i] == wanted {
+            return .Some(values[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn json_obj_str(keys: [str], values: [std.json.Value], wanted: str) -> Option<str> {
+    match json_obj_get(keys, values, wanted) {
+        .Some(.Str { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn parse_expires_seconds(val: std.json.Value) -> Option<i64> {
+    match val {
+        .Number { value } => parse_positive_seconds_str(value.text)
+        .Str { value } => parse_positive_seconds_str(value.trim())
+        _ => .None
+    }
+}
+
+priv fn parse_positive_seconds_str(text: str) -> Option<i64> {
+    if text.is_empty() { return .None }
+    // Accept integer or positive decimal like "3600.0" by truncating at '.'.
+    let head = match try text.split_once(".") {
+        .Ok(parts) => parts.before.clone()
+        .Err(_) => text.clone()
+    }
+    let parsed_secs: Option<i64> = try std.num.parse_i64(head)
+    let .Some(secs) = parsed_secs else { return .None }
+    if secs <= 0i64 { .None } else { .Some(secs) }
+}
+
+priv fn compute_expiry(now: std.time.Timestamp, secs: i64) -> Option<std.time.Timestamp> {
+    // Guard against i64 nanosecond overflow in std.time.seconds(secs).
+    if secs <= 0i64 || secs > 4_000_000_000i64 {
+        return .None
+    }
+    match try std.time.add(now, std.time.seconds(secs)) {
+        .Ok(ts) => .Some(ts)
+        .Err(_) => .None
+    }
+}
+
+priv fn parse_oauth_error_from_obj(status: u16, keys: [str], values: [std.json.Value]) -> Option<Error> {
+    let top_desc = json_obj_str(keys, values, "error_description")
+        ?? json_obj_str(keys, values, "message")
+        ?? json_obj_str(keys, values, "description")
+        ?? ""
+    if json_obj_get(keys, values, "error") is .Some(err_val) {
+        if !(err_val is .Null) {
+            match err_val {
+                .Str { value } => {
+                    let code = sanitize_text(value)
+                    let final_code = if code.is_empty() { "unknown_error" } else { code }
+                    return .Some(Error.OAuth { code: final_code, description: sanitize_text(top_desc), status })
+                }
+                .Object { keys: ekeys, values: evals } => {
+                    let raw_code = json_obj_str(ekeys.view_of(), evals.view_of(), "code")
+                        ?? json_obj_str(ekeys.view_of(), evals.view_of(), "error")
+                        ?? "unknown_error"
+                    let raw_desc = json_obj_str(ekeys.view_of(), evals.view_of(), "message")
+                        ?? json_obj_str(ekeys.view_of(), evals.view_of(), "description")
+                        ?? json_obj_str(ekeys.view_of(), evals.view_of(), "error_description")
+                        ?? top_desc
+                    let code = sanitize_text(raw_code)
+                    let final_code = if code.is_empty() { "unknown_error" } else { code }
+                    return .Some(Error.OAuth { code: final_code, description: sanitize_text(raw_desc), status })
+                }
+                _ => {
+                    let raw_code = json_obj_str(keys, values, "code") ?? "unknown_error"
+                    let code = sanitize_text(raw_code)
+                    let final_code = if code.is_empty() { "unknown_error" } else { code }
+                    return .Some(Error.OAuth { code: final_code, description: sanitize_text(top_desc), status })
+                }
+            }
+        }
+    }
+    // Without an `error` member, a top-level `code` string reports an OAuth error on non-2xx or when `access_token` is absent.
+    let has_access = match json_obj_str(keys, values, "access_token") {
+        .Some(a) => !a.is_empty()
+        .None => false
+    }
+    if status < 200u16 || status >= 300u16 || !has_access {
+        if json_obj_str(keys, values, "code") is .Some(raw_code) && !raw_code.is_empty() {
+            let code = sanitize_text(raw_code)
+            let final_code = if code.is_empty() { "unknown_error" } else { code }
+            return .Some(Error.OAuth { code: final_code, description: sanitize_text(top_desc), status })
+        }
+    }
+    .None
+}
+
+priv fn parse_token_response(status: u16, body: str, now: std.time.Timestamp) -> Token fails { Error } {
+    if status >= 300u16 && status < 400u16 {
+        fail Error.Http { detail: "token endpoint redirect refused (HTTP $status)" }
+    }
+    let root = match try std.json.decode<std.json.Value>(body) {
+        .Ok(v) => move v
+        .Err(_) => {
+            if status >= 200u16 && status < 300u16 {
+                fail Error.Protocol { detail: "token response is not valid JSON" }
+            } else {
+                fail Error.Http { detail: "token endpoint returned HTTP $status" }
+            }
+        }
+    }
+    let .Object { keys, values } = move root else {
+        if status >= 200u16 && status < 300u16 {
+            fail Error.Protocol { detail: "token response is not a JSON object" }
+        } else {
+            fail Error.Http { detail: "token endpoint returned HTTP $status" }
+        }
+    }
+    if parse_oauth_error_from_obj(status, keys.view_of(), values.view_of()) is .Some(err) {
+        fail err
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail Error.Http { detail: "token endpoint returned HTTP $status" }
+    }
+    let access_str = match json_obj_str(keys.view_of(), values.view_of(), "access_token") {
+        .Some(a) if !a.is_empty() => a
+        _ => fail Error.Protocol { detail: "token response missing access_token" }
+    }
+    let kind = match json_obj_get(keys.view_of(), values.view_of(), "token_type") {
+        .None | .Some(.Null) => "Bearer"
+        .Some(.Str { value }) if std.text.eq_ignore_ascii_case(value, "bearer") => "Bearer"
+        _ => fail Error.Protocol { detail: "unsupported token_type in token response" }
+    }
+    let refresh: Option<Secret> = match json_obj_str(keys.view_of(), values.view_of(), "refresh_token") {
+        .Some(rt) if !rt.is_empty() => .Some(Secret.new(rt))
+        _ => .None
+    }
+    let id: Option<Secret> = match json_obj_str(keys.view_of(), values.view_of(), "id_token") {
+        .Some(it) if !it.is_empty() => .Some(Secret.new(it))
+        _ => .None
+    }
+    let expires: Option<std.time.Timestamp> = match json_obj_get(keys.view_of(), values.view_of(), "expires_in") {
+        .Some(v) => match parse_expires_seconds(v) {
+            .Some(secs) => compute_expiry(now, secs)
+            .None => .None
+        }
+        .None => .None
+    }
+    let scopes: Vec<str> = []
+    if json_obj_str(keys.view_of(), values.view_of(), "scope") is .Some(sc) {
+        for part in sc.split(" ") {
+            if !part.is_empty() {
+                scopes.push(part.clone())
+            }
+        }
+    }
+    Token {
+        access: Secret.new(access_str),
+        refresh,
+        id,
+        kind,
+        scopes,
+        expires,
+    }
+}
+
+priv fn post_token_pairs(
+    provider: Provider,
+    mut pairs: Vec<(str, str)>,
+    timeout_ms: u64,
+) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
+    for tp in provider.token_params {
+        pairs.push((tp.0.clone(), tp.1.clone()))
+    }
+    let (status, body) = post_form(provider.token_url, provider, pairs.view_of(), timeout_ms, "token endpoint")?
+    let now = std.sys.Clock.wall()
+    parse_token_response(status, body, now)?
+}
+
+priv fn exchange_code(
+    provider: Provider,
+    code: Secret,
+    redirect_uri: str,
+    verifier: Secret,
+    timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS,
+) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
+    validate_provider_urls(provider)?
+    let code_str = code.reveal()
+    defer std.text.zeroize(mut code_str)
+    let ver_str = verifier.reveal()
+    defer std.text.zeroize(mut ver_str)
+    let pairs: Vec<(str, str)> = [
+        ("grant_type", "authorization_code"),
+        ("code", code_str.clone()),
+        ("redirect_uri", redirect_uri.clone()),
+        ("code_verifier", ver_str.clone()),
+    ]
+    post_token_pairs(provider, mut pairs, timeout_ms)?
+}
+
+priv fn refresh_token_request(
+    provider: Provider,
+    refresh_token: Secret,
+    timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS,
+) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
+    validate_provider_urls(provider)?
+    let rt_str = refresh_token.reveal()
+    defer std.text.zeroize(mut rt_str)
+    let pairs: Vec<(str, str)> = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", rt_str.clone()),
+    ]
+    post_token_pairs(provider, mut pairs, timeout_ms)?
+}
