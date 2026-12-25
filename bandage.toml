@@ -1,2 +1,4 @@
 # Its users are in other repositories.
 public_packages = ["login"]
+# The second example in the README.
+entry = ["demo.chatgpt.main"]

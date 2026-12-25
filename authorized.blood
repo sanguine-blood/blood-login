@@ -1,0 +1,234 @@
+/// Origin-scoped `http.Client` middleware layer that attaches and refreshes OAuth tokens.
+namespace login
+
+/// An explicit HTTP origin (`scheme`, `host`, and effective `port`) allowed to receive an account's bearer token.
+@derive(std.Eq, std.Show)
+pub struct Origin {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Parses `url` into its normalized `(scheme, host, port)` origin.
+pub fn Origin.parse(url: str) -> Origin fails { Error } {
+    let parsed = match try http.parse_url(url) {
+        .Ok(u) => move u
+        .Err(_) => fail Error.InvalidConfig { detail: "invalid origin URL" }
+    }
+    if parsed.host.is_empty() {
+        fail Error.InvalidConfig { detail: "origin URL has an empty host" }
+    }
+    let scheme = match parsed.scheme {
+        .Https => "https"
+        .Http => "http"
+    }
+    Origin {
+        scheme,
+        host: ascii_lower(parsed.host),
+        port: parsed.port,
+    }
+}
+
+priv fn origin_matches_url(origins: [Origin], url: str) -> bool {
+    let .Ok(parsed) = (try http.parse_url(url)) else { return false }
+    let scheme = match parsed.scheme {
+        .Https => "https"
+        .Http => "http"
+    }
+    for o in origins {
+        if std.text.eq_ignore_ascii_case(o.scheme, scheme)
+            && std.text.eq_ignore_ascii_case(o.host, parsed.host)
+            && o.port == parsed.port
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Configuration for the `Authorized` `http.Client` layer. `origins` has no default and must name every origin permitted to receive the token.
+@derive(std.Eq, std.Show)
+pub struct AuthorizedConfig {
+    pub provider: Provider
+    pub account: str
+    pub origins: Vec<Origin>
+    pub token_timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS
+}
+
+priv fn authz_error_to_client(req: http.ClientRequest, err: Error) -> http.ClientError {
+    let kind = match err {
+        .Cancelled => http.RequestError.Cancelled
+        .TimedOut { .. } => http.RequestError.Timeout { phase: .Total }
+        other => http.RequestError.Transport { detail: std.text.show(other) }
+    }
+    http.ClientError.Request {
+        method: req.method,
+        url: req.url.clone(),
+        kind,
+    }
+}
+
+priv fn should_authorize(req: http.ClientRequest, origins: [Origin]) -> bool {
+    if req.headers.get("Authorization") is .Some(_) {
+        return false
+    }
+    origin_matches_url(origins, req.url)
+}
+
+priv fn clone_request_with_bearer(req: http.ClientRequest, access: Secret) -> http.ClientRequest fails { http.ClientError } {
+    let tok_str = access.reveal()
+    defer std.text.zeroize(mut tok_str)
+    let cloned = req.clone()
+    match try cloned.with_bearer(tok_str) {
+        .Ok(r) => move r
+        .Err(err) => fail http.ClientError.Request {
+            method: req.method,
+            url: req.url.clone(),
+            kind: .InvalidHeader { err },
+        }
+    }
+}
+
+priv fn authz_open(
+    config: AuthorizedConfig,
+    req: http.ClientRequest,
+) -> http.OpenedResponse needs { http.Client, Store, std.sys.Clock, std.tasks.Tasks } fails { http.ClientError } {
+    if !should_authorize(req, config.origins.view_of()) {
+        return http.Client.open(req)?
+    }
+    let tok = match try token_with(config.provider, config.account, config.token_timeout_ms) {
+        .Ok(t) => move t
+        .Err(e) => fail authz_error_to_client(req, e)
+    }
+    let used_access = tok.access
+    let req1 = clone_request_with_bearer(req, used_access)?
+    let opened1 = http.Client.open(req1)?
+    if opened1.status != 401u16 {
+        return move opened1
+    }
+    // Close the first 401 body quietly, refresh once, and repeat once.
+    let (_, _, body1) = http.OpenedResponse.into_parts(move opened1)
+    http.Client.close_body(move body1) ?? ()
+    let fresh = match try renew_with(config.provider, config.account, used_access, config.token_timeout_ms) {
+        .Ok(t) => move t
+        .Err(e) => fail authz_error_to_client(req, e)
+    }
+    let req2 = clone_request_with_bearer(req, fresh.access)?
+    http.Client.open(req2)?
+}
+
+priv fn authz_execute_all(
+    config: AuthorizedConfig,
+    reqs: [http.ClientRequest],
+    max_in_flight: u64,
+) -> Vec<Result<http.ClientResponse, http.ClientError>> needs { http.Client, Store, std.sys.Clock, std.tasks.Tasks } {
+    let n = reqs.len()
+    let wants_auth: Vec<bool> = []
+    let any_auth = false
+    for r in reqs {
+        let w = should_authorize(r, config.origins.view_of())
+        if w { any_auth = true }
+        wants_auth.push(w)
+    }
+    if !any_auth {
+        return http.Client.execute_all(reqs, max_in_flight)
+    }
+    let tok_res = try token_with(config.provider, config.account, config.token_timeout_ms)
+    let results: Vec<Result<http.ClientResponse, http.ClientError>> = []
+    let wave1: Vec<http.ClientRequest> = []
+    let wave1_slots: Vec<u64> = []
+    for i in 0u64..n {
+        if !wants_auth[i] {
+            results.push(.Err(http.ClientError.Request { method: reqs[i].method, url: reqs[i].url.clone(), kind: .Transport { detail: "unanswered" } }))
+            wave1.push(reqs[i].clone())
+            wave1_slots.push(i)
+            continue
+        }
+        match tok_res {
+            .Ok(tok) => match try clone_request_with_bearer(reqs[i], tok.access) {
+                .Ok(r) => {
+                    results.push(.Err(http.ClientError.Request { method: reqs[i].method, url: reqs[i].url.clone(), kind: .Transport { detail: "unanswered" } }))
+                    wave1.push(move r)
+                    wave1_slots.push(i)
+                }
+                .Err(e) => results.push(.Err(e))
+            }
+            .Err(e) => results.push(.Err(authz_error_to_client(reqs[i], e)))
+        }
+    }
+    let wave1_out = http.Client.execute_all(wave1.view_of(), max_in_flight)
+    let retry_slots: Vec<u64> = []
+    for j in 0u64..wave1_slots.len() {
+        let slot = wave1_slots[j]
+        if j < wave1_out.len() {
+            let res = wave1_out[j].clone()
+            let is_401 = match res {
+                .Ok(resp) => resp.status == 401u16
+                .Err(.Response { status, .. }) => status == 401u16
+                .Err(_) => false
+            }
+            if wants_auth[slot] && is_401 {
+                retry_slots.push(slot)
+            }
+            results[slot] = res
+        }
+    }
+    if retry_slots.is_empty() {
+        return results
+    }
+    let used_access = match tok_res {
+        .Ok(t) => t.access
+        .Err(_) => return results
+    }
+    // One renewal shared for all 401s in the batch.
+    let renew_res = try renew_with(config.provider, config.account, used_access, config.token_timeout_ms)
+    let wave2: Vec<http.ClientRequest> = []
+    let wave2_slots: Vec<u64> = []
+    for slot in retry_slots {
+        match renew_res {
+            .Ok(fresh) => match try clone_request_with_bearer(reqs[slot], fresh.access) {
+                .Ok(r) => {
+                    wave2.push(move r)
+                    wave2_slots.push(slot)
+                }
+                .Err(e) => results[slot] = .Err(e)
+            }
+            .Err(e) => results[slot] = .Err(authz_error_to_client(reqs[slot], e))
+        }
+    }
+    if !wave2.is_empty() {
+        let wave2_out = http.Client.execute_all(wave2.view_of(), max_in_flight)
+        for j in 0u64..wave2_slots.len() {
+            if j < wave2_out.len() {
+                results[wave2_slots[j]] = wave2_out[j].clone()
+            }
+        }
+    }
+    results
+}
+
+/// Wrapping `http.Client` layer that attaches the account's bearer token to requests for `config.origins`, leaving other origins and requests with their own `Authorization` header untouched, and refreshing once on HTTP 401.
+pub layer Authorized(config: AuthorizedConfig): http.Client needs { http.Client, Store, std.sys.Clock, std.tasks.Tasks } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        authz_open(config, req)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        authz_execute_all(config, reqs, max_in_flight)
+    }
+
+    ..
+}

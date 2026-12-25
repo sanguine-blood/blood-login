@@ -1,0 +1,29 @@
+/// Signs in through the browser, saves the token in a private file, and fetches a protected URL.
+namespace demo
+
+layer StderrPrompt: login.Prompt needs { std.sys.Stdio } {
+    fn show(step: login.Step) { std.sys.Stdio.eprintln(std.text.show(step)) }
+}
+
+pub fn main() fails { login.Error, http.ClientError, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, StderrPrompt, login.Browser.System } {
+        let store_path = std.os.args().get(0) ?? "tokens.json"
+        let api_url = std.os.args().get(1) ?? "https://api.example.com/me"
+        let provider = login.Provider {
+            authorize_url: "https://auth.example.com/oauth/authorize",
+            token_url: "https://auth.example.com/oauth/token",
+            client_id: "example-cli",
+            scopes: ["openid", "profile"],
+        }
+        let origin = login.Origin.parse(api_url)?
+        provide { login.FileStore(store_path) } {
+            let tok = login.browser(provider, login.BrowserOptions { app_name: "demo" })?
+            login.Store.save("default", tok)?
+            let cfg = login.AuthorizedConfig { provider: provider.clone(), account: "default", origins: [origin] }
+            provide { login.Authorized(cfg) } {
+                let resp = http.Client.get(api_url)?.filter_status_ok()?
+                std.sys.Stdio.write_out(resp.text()?)?
+            }
+        }
+    }
+}

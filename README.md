@@ -1,0 +1,134 @@
+# blood-login
+
+OAuth 2.0 login for [Blood](https://github.com/anomalyco/blood) command-line programs. It signs in through a browser with PKCE S256 or with a device code, keeps tokens in a private `0600` JSON file, refreshes tokens safely across concurrent tasks and processes, revokes tokens on logout, and attaches bearer tokens to requests for named origins. Pure Blood, no FFI.
+
+HTTP goes through `http.Client`, so a program can run `login` over `http.Client.Live` or another `http.Client` layer. It runs on macOS and Linux. The [changelog](CHANGELOG.md) names the release of Blood that each version was tested with.
+
+## Install
+
+Copy the dependencies and the grants to your `package.blood` and run `blood pkg lock`. In a workspace the grants belong in `workspace.blood`.
+
+```blood
+Package {
+    name: "demo"
+    entry: "demo.main"
+    deps: [
+        Dep { name: "login", source: .Git { url: "github:sanguine-blood/blood-login@v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+The library ships no printing layer for `Prompt`, because Blood requires every dependent package to grant every capability used anywhere in a package. Programs provide their own three-line `Prompt` layer so headless callers do not need `.Stdio`.
+
+## Use
+
+```blood
+/// Signs in through the browser, saves the token in a private file, and fetches a protected URL.
+namespace demo
+
+layer StderrPrompt: login.Prompt needs { std.sys.Stdio } {
+    fn show(step: login.Step) { std.sys.Stdio.eprintln(std.text.show(step)) }
+}
+
+pub fn main() fails { login.Error, http.ClientError, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, StderrPrompt, login.Browser.System } {
+        let store_path = std.os.args().get(0) ?? "tokens.json"
+        let api_url = std.os.args().get(1) ?? "https://api.example.com/me"
+        let provider = login.Provider {
+            authorize_url: "https://auth.example.com/oauth/authorize",
+            token_url: "https://auth.example.com/oauth/token",
+            client_id: "example-cli",
+            scopes: ["openid", "profile"],
+        }
+        let origin = login.Origin.parse(api_url)?
+        provide { login.FileStore(store_path) } {
+            let tok = login.browser(provider, login.BrowserOptions { app_name: "demo" })?
+            login.Store.save("default", tok)?
+            let cfg = login.AuthorizedConfig { provider: provider.clone(), account: "default", origins: [origin] }
+            provide { login.Authorized(cfg) } {
+                let resp = http.Client.get(api_url)?.filter_status_ok()?
+                std.sys.Stdio.write_out(resp.text()?)?
+            }
+        }
+    }
+}
+```
+
+This is `examples/demo`. In a checkout, `blood pkg fetch` gets what it depends on and `blood run demo.main -- tokens.json https://api.example.com/me` runs it.
+
+## ChatGPT provider
+
+Here is a `login.Provider` configured for OpenAI's ChatGPT OAuth client, with port `1455` and fallback port `1457` on `localhost`, its refresh-error codes in `login_needed`, and `revoke_url` left empty:
+
+```blood
+/// Checks the ChatGPT OAuth login in a private store without contacting the network.
+namespace demo.chatgpt
+
+pub fn chatgpt_provider() -> login.Provider {
+    login.Provider {
+        authorize_url: "https://auth.openai.com/oauth/authorize",
+        token_url: "https://auth.openai.com/oauth/token",
+        client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
+        scopes: ["openid", "profile", "email", "offline_access"],
+        redirect: login.Redirect { host: .Localhost, ports: [1455u16, 1457u16], path: "/auth/callback" },
+        login_needed: ["invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated"],
+    }
+}
+
+pub fn main() fails { login.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let store_path = std.os.args().get(0) ?? "auth.json"
+        let prov = chatgpt_provider()
+        provide { login.FileStore(store_path) } {
+            match login.Store.load("openai-codex")? {
+                .Some(_) => std.sys.Stdio.eprintln("stored login present for ${prov.client_id}")
+                .None => std.sys.Stdio.eprintln("no stored login for ${prov.client_id}")
+            }
+        }
+    }
+}
+```
+
+This program is in `examples/demo` too, as `demo.chatgpt.main`.
+
+## Flows and API
+
+- `login.browser(provider, options)` runs the RFC 7636 PKCE S256 authorization code flow over a loopback listener (RFC 8252). It opens the browser through `Browser`, shows the URL through `Prompt`, and returns a `Token` without saving it.
+- `login.Attempt` (`start`, `url`, `wait`, `redeem`, `close`) splits the browser flow into steps for programs with their own interface, needing neither `Browser` nor `Prompt`. `Attempt.redeem(callback_url)` validates a pasted address with the same checks as the listener and ends a concurrent `wait` if another task is waiting.
+- `login.device(provider, options)` runs the RFC 8628 device authorization flow, including Google's `verification_url` field and HTTP 428 pending response. It returns a `Token` without saving it.
+- `login.discover(issuer)` fetches RFC 8414 authorization server metadata first and falls back to OpenID Connect Discovery on 404 or 405, validating the `issuer` and endpoints. `Discovery.provider(client_id)` builds a `Provider`.
+- `login.token(provider, account)` and `login.token_with(provider, account, timeout_ms)` return the stored token, refreshing it 60 seconds before expiry. `login.renew(provider, account, refused)` and `login.renew_with(...)` return a newer stored token if one already replaced `refused`, and otherwise refresh once, including for tokens without a known expiry. Both need only shareable services (`Store`, `http.Client`, `std.sys.Clock`, `std.tasks.Tasks`) so they run inside `fork` and `PoolTasks`.
+- `login.logout(provider, account)` revokes the refresh token (or access token if there is none) per RFC 7009 when `provider.revoke_url` is set, then removes the local record even if revocation failed.
+- `login.Authorized(config)` wraps `http.Client`, attaches the account's bearer token only to requests matching `config.origins` (scheme, host, and port) that do not already set `Authorization`, refreshes once and repeats once on HTTP 401, and coalesces batch 401 refreshes in `execute_all`.
+
+## Store files and locks
+
+`login.FileStore(path)` stores all accounts in one JSON file with format `"login": 1` and mode `0600` (creating missing parent directories with mode `0700`). If `path` is a symbolic link, the link stays in place and writes update its target. Unknown top-level and per-account JSON members survive rewrites. A damaged file or one with an unknown `login` version fails with `Error.Store` naming `path` and is never overwritten. `Token.id` is never written to disk.
+
+Account names may be any text and never appear directly in filenames. Beside the resolved store file `<target>` (with filename `<leaf>`), `FileStore` creates these sibling files:
+
+- `<target>.lock`: exclusive advisory lock held only while reading, updating, and replacing the store file, never during network requests.
+- `<target>.refresh-<16-hex>.lock`: per-account refresh lock keyed by the first 16 lowercase hex digits of `SHA-256(account)`, held across a refresh so two processes do not spend the same refresh token.
+- `.<leaf>.blood-tmp-<pid>-<n>`: temporary `0600` file staged by `std.sys.Fs.write` before atomic rename.
+- `<target>.probe.lock`: short-lived `0600` file created and removed by `check_writable` only when the store file does not yet exist.
+
+Programs that restrict file tools from reading credential files should exclude `<target>`, `<target>.lock`, `<target>.refresh-*.lock`, `<target>.probe.lock`, and `.<leaf>.blood-tmp-*`.
+
+## Security and limits
+
+- `Secret` prints `<secret>` in `Show` and compares bytes in constant time. Tokens, authorization codes, PKCE verifiers, and client secrets never appear in `Show`, errors, prompts, or listener HTML pages.
+- Every URL in `Provider` and `discover` must use `https`, except `http` on loopback (`127.0.0.0/8`, `localhost`, `::1`) for local tests.
+- Only a `GET` request to the exact redirect path with a single matching `Host` header and the matching `state` can end the browser callback wait; everything else gets an escaped HTML error page with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy: default-src 'none'`, and changes nothing.
+- Requests to token, device, and revocation endpoints refuse redirects, cap responses at 1 MiB, send `Connection: close`, and strip control characters from server error codes and descriptions.
+- A refresh that has started runs to completion and saves its result even if the caller's scope is cancelled, bounded by its timeout (default 20 seconds). Tasks waiting on another task's refresh return `Error.Cancelled` immediately when cancelled.
+- Not in 0.1.0: ID token signature verification, DPoP, pushed authorization requests, dynamic client registration (RFC 7591), protected resource metadata (RFC 9728), system keychains, and Windows.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

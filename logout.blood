@@ -1,0 +1,44 @@
+/// OAuth 2.0 token revocation (RFC 7009) and local logout.
+namespace login
+
+/// Revokes the stored refresh token (or access token when there is no refresh token) if `provider.revoke_url` is set, then removes the local record.
+/// The local record is removed even if revocation fails, and the caller receives `Error.RevokeFailed`.
+pub fn logout(
+    provider: Provider,
+    account: str,
+    timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS,
+) needs { Store, http.Client } fails { Error } {
+    let .Some(tok) = Store.load(account)? else {
+        return
+    }
+    let revoke_err: Option<Error> = if !provider.revoke_url.is_empty() {
+        let (target_secret, hint) = match tok.refresh {
+            .Some(rt) if !rt.is_empty() => (rt, "refresh_token")
+            _ => (tok.access.clone(), "access_token")
+        }
+        let secret_str = target_secret.reveal()
+        defer std.text.zeroize(mut secret_str)
+        let pairs: Vec<(str, str)> = [
+            ("token", secret_str.clone()),
+            ("token_type_hint", hint),
+        ]
+        match try post_form(provider.revoke_url, provider, pairs.view_of(), timeout_ms, "revocation endpoint") {
+            .Ok((status, _body)) => {
+                if status >= 200u16 && status < 300u16 {
+                    .None
+                } else {
+                    .Some(Error.Http { detail: "revocation endpoint returned HTTP $status" })
+                }
+            }
+            .Err(err) => .Some(err)
+        }
+    } else {
+        .None
+    }
+
+    // Always remove the local record even if revocation failed.
+    let _ = Store.remove(account)?
+    if revoke_err is .Some(err) {
+        fail Error.RevokeFailed { detail: std.text.show(err) }
+    }
+}

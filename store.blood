@@ -19,6 +19,18 @@ pub shareable service Store {
     fn lock_refresh(_account: str) -> u64 fails { Error } { 0u64 }
     /// Releases a lock acquired via `lock_refresh`.
     fn unlock_refresh(_handle: u64) { () }
+    /// Registers a caller in the in-process single-flight refresh table for `account`.
+    /// Returns `> 0` if the caller is the leader, or `0` if queued as a follower on `sink`.
+    fn refresh_join(_account: str, move sink: std.sync.Sink<Result<Token, Error>>) -> u64 {
+        std.sync.Sink.release(move sink)
+        1u64
+    }
+    /// Completes an in-process single-flight refresh and delivers `outcome` to all waiting followers.
+    fn refresh_finish(_flight_id: u64, _outcome: Result<Token, Error>) { () }
+    /// Returns `true` if `rt` was previously rejected for `account` with a `login_needed` error.
+    fn is_refresh_dead(_account: str, _rt: Secret) -> bool { false }
+    /// Marks `rt` as rejected for `account` so it is never sent again.
+    fn mark_refresh_dead(_account: str, _rt: Secret) { () }
 }
 
 priv struct RefreshLockTable {
@@ -380,7 +392,9 @@ priv fn file_store_check_writable(path: str) needs { std.sys.Fs, std.tasks.Tasks
 /// Lock files appear beside the resolved target as `<path>.lock` and `<path>.refresh-<hash>.lock`; atomic writes stage a sibling `.<leaf>.blood-tmp-<pid>-<n>`.
 pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
     let refresh_locks: std.sync.Mutex<RefreshLockTable> = std.sync.Mutex.new(RefreshLockTable {})
+    let refresh_hub: std.sync.Mutex<RefreshHub> = std.sync.Mutex.new(RefreshHub {})
     defer close_refresh_locks(move refresh_locks)
+    defer close_refresh_hub(move refresh_hub)
 
     fn load(account: str) -> Option<Token> fails { Error } {
         let resolved = resolve_store_path(path)?
@@ -457,5 +471,21 @@ pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
         if raw_opt is .Some(raw) {
             unlock_and_close(std.os.from_raw(raw))
         }
+    }
+
+    fn refresh_join(account: str, move sink: std.sync.Sink<Result<Token, Error>>) -> u64 {
+        hub_join(refresh_hub, account, move sink)
+    }
+
+    fn refresh_finish(flight_id: u64, outcome: Result<Token, Error>) {
+        hub_finish(refresh_hub, flight_id, outcome)
+    }
+
+    fn is_refresh_dead(account: str, rt: Secret) -> bool {
+        hub_is_dead(refresh_hub, account, rt)
+    }
+
+    fn mark_refresh_dead(account: str, rt: Secret) {
+        hub_mark_dead(refresh_hub, account, rt)
     }
 }

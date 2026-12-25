@@ -246,3 +246,22 @@ test "FileStore serializes concurrent writers across tasks and processes" {
         }
     }
 }
+
+test "FileStore leaves the prior record whole if a crash leaves a partial temp file behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-crash-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("auth.json")?
+        let partial_tmp = tmp.join(".auth.json.blood-tmp-99999-1")?
+        provide { FileStore(path) } {
+            Store.save("acct", Token { access: Secret.new("old-good"), refresh: .Some(Secret.new("rt-good")) })?
+            // Simulate a crash mid-write leaving a truncated sibling temporary file.
+            std.sys.write_text(partial_tmp, "{\"login\":1,\"accounts\":{\"acct\":{\"access_token\":\"tru")?
+            let loaded = Store.load("acct")?
+            assert loaded is .Some(t) && t.access.reveal() == "old-good" && t.refresh == .Some(Secret.new("rt-good"))
+            // Subsequent saves still succeed atomically.
+            Store.save("acct", Token { access: Secret.new("new-good"), refresh: .Some(Secret.new("rt-2")) })?
+            assert Store.load("acct")? is .Some(t) && t.access.reveal() == "new-good"
+        }
+    }
+}
