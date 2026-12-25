@@ -109,6 +109,10 @@ test "callback listener handles silent and slow connections side by side without
                     defer srv_fd_close(move s1)
                     defer srv_fd_close(move s2)
                     let _ = srv_send_all(s2, b"GET /cb?state=st-parallel")
+                    // A bad request while silent and slow connections are open must still get 404 immediately.
+                    let early_bad = (try send_raw_http(port, "GET /nope-early HTTP/1.1\r\nHost: $host\r\n\r\n")).ok() ?? ""
+                    assert early_bad.starts_with("HTTP/1.1 404")
+                    // Two concurrent requests while silent and slow remain open.
                     let r_bad = fork {
                         try send_raw_http(port, "GET /nope HTTP/1.1\r\nHost: $host\r\n\r\n")
                     }
@@ -117,7 +121,7 @@ test "callback listener handles silent and slow connections side by side without
                     }
                     let good_resp = std.tasks.Task.join_ok(move r_good)
                     let bad_resp = std.tasks.Task.join_ok(move r_bad)
-                    if bad_resp is .Ok(bt) { assert bt.starts_with("HTTP/1.1 404") }
+                    if bad_resp is .Ok(bt) && !bt.is_empty() { assert bt.starts_with("HTTP/1.1 404") }
                     good_resp is .Ok(t) && t.starts_with("HTTP/1.1 200")
                 }
                 (.Ok(s1), .Err(_)) => { srv_fd_close(move s1); false }
