@@ -31,6 +31,11 @@ impl std.Show for Discovery {
             if i > 0u64 { s.push(", ") }
             s.push(sanitize_text(d.scopes_supported[i]))
         }
+        s.push("], token_endpoint_auth_methods: [")
+        for i in 0u64..d.token_endpoint_auth_methods.len() {
+            if i > 0u64 { s.push(", ") }
+            s.push(sanitize_text(d.token_endpoint_auth_methods[i]))
+        }
         s.push("], iss_parameter_supported: ")
         s.push(if d.iss_parameter_supported { "true" } else { "false" })
         s.push(" }")
@@ -133,19 +138,19 @@ priv fn parse_discovery_doc(expected_issuer: str, body: str) -> Discovery fails 
         .Some(v) if !v.is_empty() => v
         _ => fail Error.Protocol { detail: "discovery document missing token_endpoint" }
     }
-    let _ = validate_url(token_url, "token_endpoint")?
+    let _ = validate_server_url(token_url, "token_endpoint", false)?
 
     let authorize_url = json_obj_str(ks, vs, "authorization_endpoint") ?? ""
     if !authorize_url.is_empty() {
-        let _ = validate_url(authorize_url, "authorization_endpoint")?
+        let _ = validate_server_url(authorize_url, "authorization_endpoint", false)?
     }
     let device_url = json_obj_str(ks, vs, "device_authorization_endpoint") ?? ""
     if !device_url.is_empty() {
-        let _ = validate_url(device_url, "device_authorization_endpoint")?
+        let _ = validate_server_url(device_url, "device_authorization_endpoint", false)?
     }
     let revoke_url = json_obj_str(ks, vs, "revocation_endpoint") ?? ""
     if !revoke_url.is_empty() {
-        let _ = validate_url(revoke_url, "revocation_endpoint")?
+        let _ = validate_server_url(revoke_url, "revocation_endpoint", false)?
     }
     if authorize_url.is_empty() && device_url.is_empty() {
         fail Error.Protocol { detail: "discovery document missing authorization_endpoint" }

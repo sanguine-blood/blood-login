@@ -39,7 +39,11 @@ pub fn logout(
         .None
     }
 
-    // Always remove the local record even if revocation failed.
+    if revoke_err is .Some(.Cancelled) || std.tasks.scope_cancelled() {
+        fail Error.Cancelled
+    }
+
+    // Always remove the local record even if revocation failed (unless the call itself was cancelled).
     let _ = Store.remove(account)?
     if revoke_err is .Some(err) {
         fail Error.RevokeFailed { detail: std.text.show(err) }

@@ -33,7 +33,7 @@ priv fn bind_v4_and_optional_v6(
     req_port: u16,
 ) -> Option<(i32, i32, u16)> needs { std.sys.Net } {
     let tries: u64 = if req_port == 0u16 && host == .Localhost { 5u64 } else { 1u64 }
-    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
+    let opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 128 }
     for _ in 0u64..tries {
         let v4 = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(req_port), opts) {
             .Ok(fd) => move fd
@@ -139,8 +139,9 @@ priv fn callback_html_response(status: u16, app_name: str, title: str, message: 
 }
 
 priv fn is_valid_listener_host(host_header: str, expected_host: RedirectHost, port: u16) -> bool {
-    let ip_host = "127.0.0.1:$port"
-    if std.text.eq_ignore_ascii_case(host_header, ip_host) {
+    if std.text.eq_ignore_ascii_case(host_header, "127.0.0.1:$port")
+        || (port == 80u16 && std.text.eq_ignore_ascii_case(host_header, "127.0.0.1"))
+    {
         return true
     }
     match expected_host {
@@ -148,6 +149,9 @@ priv fn is_valid_listener_host(host_header: str, expected_host: RedirectHost, po
         .Localhost =>
             std.text.eq_ignore_ascii_case(host_header, "localhost:$port")
                 || std.text.eq_ignore_ascii_case(host_header, "[::1]:$port")
+                || (port == 80u16
+                    && (std.text.eq_ignore_ascii_case(host_header, "localhost")
+                        || std.text.eq_ignore_ascii_case(host_header, "[::1]")))
     }
 }
 
@@ -161,13 +165,16 @@ priv fn count_query_param(query: str, wanted: str) -> UniqueParam {
     let value = ""
     for part in query.split("&") {
         if part.is_empty() { continue }
-        let .Ok(pair) = (try part.split_once("=")) else { continue }
+        let (raw_k, raw_v) = match try part.split_once("=") {
+            .Ok(pair) => (pair.before.clone(), pair.after.clone())
+            .Err(_) => (part.clone(), "")
+        }
         let k = ""
-        std.enc.push_percent_decode_form_lossy(mut k, pair.before)
+        std.enc.push_percent_decode_form_lossy(mut k, raw_k)
         if k == wanted {
             count += 1u64
-            if count == 1u64 {
-                std.enc.push_percent_decode_form_lossy(mut value, pair.after)
+            if count == 1u64 && !raw_v.is_empty() {
+                std.enc.push_percent_decode_form_lossy(mut value, raw_v)
             }
         }
     }
@@ -272,6 +279,39 @@ priv fn trim_http_ows(s: str) -> Option<str> {
     .Some(s[start..end].clone())
 }
 
+priv fn parse_callback_headers_host(lines: [str], app_name: str) -> Result<str, CallbackDecision> {
+    let host_count: u64 = 0u64
+    let host_val = ""
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { break }
+        let .Ok(kv) = (try line.split_once(":")) else {
+            return .Err(CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Malformed HTTP header.") })
+        }
+        if !is_valid_header_name(kv.before) {
+            return .Err(CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP header name.") })
+        }
+        let .Some(val) = trim_http_ows(kv.after) else {
+            return .Err(CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP header value.") })
+        }
+        if std.text.eq_ignore_ascii_case(kv.before, "Host") {
+            host_count += 1u64
+            host_val = val
+        }
+    }
+    if host_count != 1u64 {
+        return .Err(CallbackDecision { response: callback_html_response(400u16, app_name, "Invalid host", "The Host header does not match this sign-in listener.") })
+    }
+    .Ok(host_val)
+}
+
+priv fn has_bare_line_endings(lines: [str]) -> bool {
+    for line in lines {
+        if line.contains("\n") || line.contains("\r") { return true }
+    }
+    false
+}
+
 priv fn evaluate_callback_request(
     head: str,
     oversized: bool,
@@ -279,80 +319,36 @@ priv fn evaluate_callback_request(
 ) -> CallbackDecision {
     let app_name = expect.app_name
     if oversized {
-        return CallbackDecision {
-            response: callback_html_response(431u16, app_name, "Request too large", "This request exceeded the callback size limit."),
-        }
+        return CallbackDecision { response: callback_html_response(431u16, app_name, "Request too large", "This request exceeded the callback size limit.") }
     }
     let lines = head.split("\r\n")
-    if lines.is_empty() {
-        return CallbackDecision {
-            response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP request."),
-        }
-    }
-    for line in lines {
-        if line.contains("\n") || line.contains("\r") {
-            return CallbackDecision {
-                response: callback_html_response(400u16, app_name, "Bad request", "Invalid line ending in HTTP request."),
-            }
-        }
+    if lines.is_empty() || has_bare_line_endings(lines.view_of()) {
+        return CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP request.") }
     }
     let req_parts = lines[0].split(" ")
     if req_parts.len() != 3u64 || (req_parts[2] != "HTTP/1.1" && req_parts[2] != "HTTP/1.0") {
-        return CallbackDecision {
-            response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP request line."),
-        }
+        return CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP request line.") }
     }
-    let method = req_parts[0]
+    let host_val = match parse_callback_headers_host(lines.view_of(), app_name) {
+        .Ok(h) => h
+        .Err(dec) => return dec
+    }
+    if !is_valid_listener_host(host_val, expect.host, expect.port) {
+        return CallbackDecision { response: callback_html_response(400u16, app_name, "Invalid host", "The Host header does not match this sign-in listener.") }
+    }
+    if req_parts[0] != "GET" {
+        return CallbackDecision { response: callback_html_response(405u16, app_name, "Method not allowed", "Only GET requests are accepted by this sign-in listener.") }
+    }
     let target = req_parts[1]
-    // Require strictly valid RFC 9110 header syntax and exactly one matching Host header.
-    let host_count: u64 = 0u64
-    let host_val = ""
-    for i in 1u64..lines.len() {
-        let line = lines[i]
-        if line.is_empty() { break }
-        let .Ok(kv) = (try line.split_once(":")) else {
-            return CallbackDecision {
-                response: callback_html_response(400u16, app_name, "Bad request", "Malformed HTTP header."),
-            }
-        }
-        if !is_valid_header_name(kv.before) {
-            return CallbackDecision {
-                response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP header name."),
-            }
-        }
-        let .Some(val) = trim_http_ows(kv.after) else {
-            return CallbackDecision {
-                response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP header value."),
-            }
-        }
-        if std.text.eq_ignore_ascii_case(kv.before, "Host") {
-            host_count += 1u64
-            host_val = val
-        }
-    }
-    if host_count != 1u64 || !is_valid_listener_host(host_val, expect.host, expect.port) {
-        return CallbackDecision {
-            response: callback_html_response(400u16, app_name, "Invalid host", "The Host header does not match this sign-in listener."),
-        }
-    }
-    if method != "GET" {
-        return CallbackDecision {
-            response: callback_html_response(405u16, app_name, "Method not allowed", "Only GET requests are accepted by this sign-in listener."),
-        }
-    }
     if target.contains("#") {
-        return CallbackDecision {
-            response: callback_html_response(400u16, app_name, "Bad request", "Unexpected fragment in callback target."),
-        }
+        return CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Unexpected fragment in callback target.") }
     }
     let (path, query) = match try target.split_once("?") {
         .Ok(p) => (p.before.clone(), p.after.clone())
         .Err(_) => (target.clone(), "")
     }
     if path != expect.path {
-        return CallbackDecision {
-            response: callback_html_response(404u16, app_name, "Not found", "This path is not the sign-in callback."),
-        }
+        return CallbackDecision { response: callback_html_response(404u16, app_name, "Not found", "This path is not the sign-in callback.") }
     }
     match evaluate_callback_query(query, expect.state, expect.issuer, expect.require_iss) {
         .None => CallbackDecision {
@@ -465,6 +461,76 @@ priv fn accept_ready_fds(raw_listener: i32) -> Vec<i32> needs { std.sys.Net } {
     fds
 }
 
+priv fn cb_ready_listener_raw(l: CallbackListener, idx: u32) -> i32 {
+    if idx == 0u32 { l.v4_raw } else if idx == 3u32 && l.v6_raw >= 0i32 { l.v6_raw } else { -1i32 }
+}
+
+priv fn cb_try_claim_conn(active_conns: std.sync.Atomic<u64>, conn_raw: i32) -> bool needs { std.sys.Net } {
+    let prev = active_conns.fetch_add(1u64, .AcqRel)
+    if prev >= MAX_CALLBACK_CONNS {
+        let _ = active_conns.fetch_sub(1u64, .AcqRel)
+        std.sys.Net.close(std.os.from_raw(conn_raw)) ?? ()
+        return false
+    }
+    true
+}
+
+priv fn cb_poll_loop(
+    l: CallbackListener,
+    expect: CallbackExpect,
+    deadline_ns: u64,
+    done_ch: std.sync.Channel<Result<Secret, Error>>,
+    active_conns: std.sync.Atomic<u64>,
+    done_rx: std.sync.Receiver<Result<Secret, Error>>,
+    ext_rx: std.sync.Receiver<Result<Secret, Error>>,
+) -> Result<Secret, Error> needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let v4_fd = std.os.from_raw(l.v4_raw)
+    defer { let _ = std.os.into_raw(move v4_fd) }
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        defer { workers.drain_with { move t => std.tasks.Task.cancel(move t) } }
+        let slot = std.sync.IoSlot.new()
+        defer cb_slot_close(move slot)
+        let v4_src = match try slot.io(v4_fd.borrow(), std.sys.Interest.of(.Readable)) {
+            .Ok(s) => s
+            .Err(_) => return .Err(Error.Protocol { detail: "failed to poll callback listener" })
+        }
+        let done_src = slot.chan(done_rx)
+        let ext_src = slot.chan(ext_rx)
+        let sources: Vec<std.sync.WaitSource> = [v4_src, done_src.source(), ext_src.source()]
+        if l.v6_raw >= 0i32 {
+            let v6_fd = std.os.from_raw(l.v6_raw)
+            defer { let _ = std.os.into_raw(move v6_fd) }
+            if (try slot.io(v6_fd.borrow(), std.sys.Interest.of(.Readable))) is .Ok(s6) {
+                sources.push(s6)
+            }
+        }
+        let final_res: Result<Secret, Error> = loop {
+            if slot.chan_recv(done_src) is .Ok(r) { break move r }
+            if slot.chan_recv(ext_src) is .Ok(r) { break move r }
+            let waited = try {
+                std.sync.wait_any(mut slot, sources.view_of(), .Some(deadline_ns))?
+            } catch {
+                std.tasks.Cancelled {} => break Result<Secret, Error>.Err(Error.Cancelled)
+                std.sys.IoError { .. } => break Result<Secret, Error>.Err(Error.Protocol { detail: "callback poll failed" })
+            }
+            let .Some(idx) = waited else {
+                break Result<Secret, Error>.Err(Error.TimedOut { detail: "timed out waiting for browser callback" })
+            }
+            let listen_raw = cb_ready_listener_raw(l, idx)
+            if listen_raw < 0i32 { continue }
+            for conn_raw in accept_ready_fds(listen_raw) {
+                if !cb_try_claim_conn(active_conns, conn_raw) { continue }
+                let c = conn_raw
+                workers.push_linear(fork { cb_serve_conn(c, expect, deadline_ns, done_ch, active_conns) })
+            }
+        }
+        let _ = slot.remove_chan(move done_src)
+        let _ = slot.remove_chan(move ext_src)
+        final_res
+    }
+}
+
 /// Waits for a valid callback on `l` or an external wake on `external_wake`, using `IoSlot` readiness without polling.
 priv fn callback_wait(
     l: CallbackListener,
@@ -480,10 +546,6 @@ priv fn callback_wait(
     let done_ch = std.sync.Channel.unbounded<Result<Secret, Error>>()
     defer std.sync.Channel.release(move done_ch)
     let active_conns = std.sync.Atomic.new(0u64)
-
-    let v4_fd = std.os.from_raw(l.v4_raw)
-    defer { let _ = std.os.into_raw(move v4_fd) }
-
     let expect = CallbackExpect {
         host: l.host,
         port: l.port,
@@ -495,72 +557,7 @@ priv fn callback_wait(
     }
     let outcome: Result<Secret, Error> = std.sync.Channel.with_receiver(done_ch, { done_rx =>
         std.sync.Channel.with_receiver(external_wake, { ext_rx =>
-            scope {
-                let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-                defer {
-                    workers.drain_with { move t => std.tasks.Task.cancel(move t) }
-                }
-                let slot = std.sync.IoSlot.new()
-                defer cb_slot_close(move slot)
-                let v4_src = match try slot.io(v4_fd.borrow(), std.sys.Interest.of(.Readable)) {
-                    .Ok(s) => s
-                    .Err(_) => return Result<Secret, Error>.Err(Error.Protocol { detail: "failed to poll callback listener" })
-                }
-                let v6_src_opt: Option<std.sync.WaitSource> = if l.v6_raw >= 0i32 {
-                    let v6_fd = std.os.from_raw(l.v6_raw)
-                    defer { let _ = std.os.into_raw(move v6_fd) }
-                    (try slot.io(v6_fd.borrow(), std.sys.Interest.of(.Readable))).ok()
-                } else {
-                    .None
-                }
-                let done_src = slot.chan(done_rx)
-                let ext_src = slot.chan(ext_rx)
-                let sources: Vec<std.sync.WaitSource> = [v4_src, done_src.source(), ext_src.source()]
-                if v6_src_opt is .Some(s6) {
-                    sources.push(s6)
-                }
-                let final_res: Result<Secret, Error> = loop {
-                    if slot.chan_recv(done_src) is .Ok(r) {
-                        break move r
-                    }
-                    if slot.chan_recv(ext_src) is .Ok(r) {
-                        break move r
-                    }
-                    let waited = try {
-                        std.sync.wait_any(mut slot, sources.view_of(), .Some(deadline_ns))?
-                    } catch {
-                        std.tasks.Cancelled {} => break Result<Secret, Error>.Err(Error.Cancelled)
-                        std.sys.IoError { .. } => break Result<Secret, Error>.Err(Error.Protocol { detail: "callback poll failed" })
-                    }
-                    let .Some(idx) = waited else {
-                        break Result<Secret, Error>.Err(Error.TimedOut { detail: "timed out waiting for browser callback" })
-                    }
-                    let listen_raw = if idx == 0u32 {
-                        l.v4_raw
-                    } else if idx == 3u32 && l.v6_raw >= 0i32 {
-                        l.v6_raw
-                    } else {
-                        -1i32
-                    }
-                    if listen_raw >= 0i32 {
-                        for conn_raw in accept_ready_fds(listen_raw) {
-                            let prev = active_conns.fetch_add(1u64, .AcqRel)
-                            if prev >= MAX_CALLBACK_CONNS {
-                                let _ = active_conns.fetch_sub(1u64, .AcqRel)
-                                std.sys.Net.close(std.os.from_raw(conn_raw)) ?? ()
-                                continue
-                            }
-                            let c = conn_raw
-                            workers.push_linear(fork {
-                                cb_serve_conn(c, expect, deadline_ns, done_ch, active_conns)
-                            })
-                        }
-                    }
-                }
-                let _ = slot.remove_chan(move done_src)
-                let _ = slot.remove_chan(move ext_src)
-                final_res
-            }
+            cb_poll_loop(l, expect, deadline_ns, done_ch, active_conns, done_rx, ext_rx)
         })
     })
     outcome?

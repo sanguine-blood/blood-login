@@ -146,7 +146,7 @@ Programs that restrict file tools from reading credential files should exclude `
 - Only a `GET` request to the exact redirect path with a single matching `Host` header and the matching `state` can end the browser callback wait; everything else gets an escaped HTML error page with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy: default-src 'none'`, and changes nothing.
 - Requests to token, device, and revocation endpoints refuse redirects, cap responses at 1 MiB, send `Connection: close`, and strip control and bidirectional formatting characters from server error codes, descriptions, and scopes.
 - A refresh that has started runs to completion and saves its result even if the caller's scope is cancelled, bounded by its timeout (default 20 seconds). Tasks waiting on another task's refresh return `Error.Cancelled` immediately when cancelled.
-- Not in 0.1.0: ID token signature verification, DPoP, pushed authorization requests, dynamic client registration (RFC 7591), protected resource metadata (RFC 9728), system keychains, and Windows.
+- There is no support for ID token signature verification, DPoP, pushed authorization requests, dynamic client registration (RFC 7591), protected resource metadata (RFC 9728), system keychains, or Windows.
 
 ## Licence
 

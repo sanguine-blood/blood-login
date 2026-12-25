@@ -39,10 +39,10 @@ pub layer CoordinatedStore(): Store needs { Store } {
     fn check_writable() fails { Error } { Store.check_writable()? }
     fn lock_refresh(account: str) -> u64 fails { Error } { Store.lock_refresh(account)? }
     fn unlock_refresh(handle: u64) { Store.unlock_refresh(handle) }
-    fn refresh_join(account: str, move sink: std.sync.Sink<Result<Token, Error>>) -> u64 {
+    fn refresh_join(account: str, move sink: std.sync.Sink<FlightResult>) -> u64 {
         hub_join(coord_hub, account, move sink)
     }
-    fn refresh_finish(flight_id: u64, outcome: Result<Token, Error>) {
+    fn refresh_finish(flight_id: u64, outcome: FlightResult) {
         hub_finish(coord_hub, flight_id, outcome)
     }
     fn is_refresh_dead(account: str, rt: Secret) -> Option<str> {
@@ -146,10 +146,10 @@ pub layer MemoryStore(): Store {
         out
     }
 
-    fn refresh_join(account: str, move sink: std.sync.Sink<Result<Token, Error>>) -> u64 {
+    fn refresh_join(account: str, move sink: std.sync.Sink<FlightResult>) -> u64 {
         hub_join(hub, account, move sink)
     }
-    fn refresh_finish(flight_id: u64, outcome: Result<Token, Error>) {
+    fn refresh_finish(flight_id: u64, outcome: FlightResult) {
         hub_finish(hub, flight_id, outcome)
     }
     fn is_refresh_dead(account: str, rt: Secret) -> Option<str> {

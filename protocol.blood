@@ -97,9 +97,53 @@ priv fn validate_url(url: str, field: str) -> http.Url fails { Error } {
     }
 }
 
+/// Validates a URL received from a remote server (`Error.Protocol` on failure), optionally allowing `#fragment` for browser links.
+priv fn validate_server_url(url: str, field: str, allow_fragment: bool) -> http.Url fails { Error } {
+    if url.is_empty() {
+        fail Error.Protocol { detail: "$field must not be empty" }
+    }
+    if !allow_fragment && url.contains("#") {
+        fail Error.Protocol { detail: "$field must not contain a fragment" }
+    }
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            fail Error.Protocol { detail: "$field contains invalid characters" }
+        }
+    }
+    let to_parse = if allow_fragment {
+        match try url.split_once("#") {
+            .Ok(p) => p.before.clone()
+            .Err(_) => url.clone()
+        }
+    } else {
+        url.clone()
+    }
+    let parsed = match try http.parse_url(to_parse) {
+        .Ok(u) => move u
+        .Err(_) => fail Error.Protocol { detail: "$field is not a valid URL" }
+    }
+    if parsed.host.is_empty() {
+        fail Error.Protocol { detail: "$field has an empty host" }
+    }
+    match parsed.scheme {
+        .Https => parsed
+        .Http => {
+            if is_loopback_host(parsed.host) {
+                parsed
+            } else {
+                fail Error.Protocol { detail: "$field must use https (http is allowed only for loopback addresses)" }
+            }
+        }
+    }
+}
+
 priv fn validate_provider_urls(provider: Provider) fails { Error } {
     if provider.client_id.is_empty() {
         fail Error.InvalidConfig { detail: "client_id must not be empty" }
+    }
+    if provider.require_iss && provider.issuer.is_empty() {
+        fail Error.InvalidConfig { detail: "require_iss requires a non-empty issuer" }
     }
     let _ = validate_url(provider.token_url, "token_url")?
     if !provider.authorize_url.is_empty() {
@@ -340,7 +384,17 @@ priv fn post_form(
 priv fn collect_provider_secrets(provider: Provider, extra: [str]) -> Vec<str> {
     let out: Vec<str> = []
     if provider.client_secret is .Some(cs) && !cs.is_empty() {
-        out.push(cs.reveal())
+        let raw_sec = cs.reveal()
+        defer std.text.zeroize(mut raw_sec)
+        out.push(raw_sec.clone())
+        if provider.secret_in is .Basic {
+            let enc_id = percent_form(provider.client_id)
+            let enc_sec = percent_form(raw_sec)
+            defer std.text.zeroize(mut enc_sec)
+            let joined = "${enc_id}:${enc_sec}"
+            defer std.text.zeroize(mut joined)
+            out.push(std.enc.base64_str(std.bytes.of_str(joined).view_of(), .Standard))
+        }
     }
     for s in extra {
         if !s.is_empty() { out.push(s.clone()) }

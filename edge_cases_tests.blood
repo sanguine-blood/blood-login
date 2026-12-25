@@ -1,0 +1,343 @@
+/// Edge-case tests for Attempt recovery, device cancellation/polling, Authorized same-origin endpoints, store crash recovery, redaction, and API contracts.
+namespace login
+
+test "Attempt.wait timeout or cancellation does not poison subsequent Attempt.redeem" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"redeemed-after-timeout\",\"token_type\":\"Bearer\"}"),
+            json_reply(200u16, "{\"access_token\":\"redeemed-after-cancel\",\"token_type\":\"Bearer\"}"),
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"redeemed-during-cancel\",\"token_type\":\"Bearer\"}" },
+        ]) { srv =>
+            let prov = Provider {
+                authorize_url: srv.url("/auth"),
+                token_url: srv.url("/token"),
+                client_id: "c1",
+                redirect: Redirect { host: .Ip, ports: [], path: "/cb" },
+            }
+
+            // 1. Timeout in Attempt.wait leaves Attempt usable for Attempt.redeem.
+            let a1 = Attempt.start(prov, BrowserOptions { timeout_ms: 40u64 })?
+            defer Attempt.close(move a1)
+            let st1 = parse_query_val(a1.url(), "state") ?? ""
+            assert (try a1.wait()) is .Err(.TimedOut { .. })
+            let t1 = a1.redeem("${a1.redirect_uri()}?code=valid-1&state=${st1}")?
+            assert t1.access.reveal() == "redeemed-after-timeout"
+
+            // 2. Scope cancellation in Attempt.wait leaves Attempt usable for Attempt.redeem.
+            let a2 = Attempt.start(prov, BrowserOptions { timeout_ms: 30_000u64 })?
+            defer Attempt.close(move a2)
+            let st2 = parse_query_val(a2.url(), "state") ?? ""
+            let timed_out = try {
+                with_timeout(std.time.millis(40)) {
+                    let _ = try a2.wait()
+                    false
+                }
+            } catch {
+                std.tasks.Timeout {} => true
+            }
+            assert timed_out
+            let t2 = a2.redeem("${a2.redirect_uri()}?code=valid-2&state=${st2}")?
+            assert t2.access.reveal() == "redeemed-after-cancel"
+
+            // 3. Concurrent wait cancelled while redeem runs does not poison redeem.
+            let a3 = Attempt.start(prov, BrowserOptions { timeout_ms: 30_000u64 })?
+            defer Attempt.close(move a3)
+            let st3 = parse_query_val(a3.url(), "state") ?? ""
+            let uri3 = a3.redirect_uri()
+            let r3: Result<Token, Error> = scope {
+                let w_task = fork {
+                    let _ = try {
+                        with_timeout(std.time.millis(30)) {
+                            let _ = try a3.wait()
+                            false
+                        }
+                    } catch {
+                        std.tasks.Timeout {} => true
+                    }
+                }
+                let red_task = fork { try a3.redeem("${uri3}?code=valid-3&state=${st3}") }
+                assert srv.wait_requests(3u64)
+                std.tasks.Task.join_ok(move w_task)
+                srv.release()
+                std.tasks.Task.join_ok(move red_task)
+            }
+            assert r3 is .Ok(t3) && t3.access.reveal() == "redeemed-during-cancel"
+            assert srv.request_count() == 3u64
+        }?
+    }
+}
+
+test "device flow wakes immediately on cancellation during live sleep and performs final poll at deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        // 1. Live clock cancellation wakes promptly (< 400ms) instead of hanging for full 1000ms interval.
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"dc1\",\"user_code\":\"U1\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":60,\"interval\":1}"),
+            json_reply(400u16, "{\"error\":\"authorization_pending\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let inner = std.sync.Mutex.new<Option<Result<Token, Error>>>(.None)
+            defer { let _ = std.sync.Mutex.into_inner(move inner) }
+            let t0 = std.sync.wait_clock_ns()
+            let did_timeout = provide { RecordingPrompt(move log.share()) } {
+                try {
+                    with_timeout(std.time.millis(60)) {
+                        let r = try device(prov)
+                        record_token_res(inner, move r)
+                        false
+                    }
+                } catch {
+                    std.tasks.Timeout {} => true
+                }
+            }
+            let elapsed_ms = (std.sync.wait_clock_ns() - t0) / 1_000_000u64
+            assert did_timeout
+            assert elapsed_ms < 400u64
+            assert inner.with { mut o => o is .Some(.Err(.Cancelled)) }
+        }?
+
+        // 2. With expires_in=10, interval=5, the 2nd poll at t=10s is sent and succeeds when approved.
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"dc2\",\"user_code\":\"U2\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":10,\"interval\":5}"),
+            json_reply(400u16, "{\"error\":\"authorization_pending\"}"),
+            json_reply(200u16, "{\"access_token\":\"approved-on-final-poll\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let tok = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                device(prov)?
+            }
+            assert tok.access.reveal() == "approved-on-final-poll"
+            assert srv.request_count() == 3u64
+        }?
+    }
+}
+
+test "Authorized skips same-origin OAuth endpoints so login, logout, and token refresh work inside Authorized" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"init-tok\",\"refresh_token\":\"rt-init\",\"expires_in\":3600}"),
+            .Response { status: 200u16, headers: [], body: "" },
+            json_reply(200u16, "{\"access_token\":\"refreshed-tok\",\"refresh_token\":\"rt-new\",\"expires_in\":3600}"),
+            json_reply(200u16, "{\"api\":\"ok\"}"),
+        ]) { srv =>
+            let prov = Provider {
+                authorize_url: srv.url("/oauth/authorize"),
+                token_url: srv.url("/oauth/token"),
+                revoke_url: srv.url("/oauth/revoke"),
+                client_id: "public-cli",
+            }
+            let allowed = Origin.parse(srv.url(""))?
+            let cfg = AuthorizedConfig { provider: prov.clone(), account: "acct", origins: [allowed] }
+
+            provide { MemoryStore(), Authorized(cfg) } {
+                // 1. Initial login inside Authorized succeeds without needing an existing stored token.
+                let a = Attempt.start(prov)?
+                defer Attempt.close(move a)
+                let st = parse_query_val(a.url(), "state") ?? ""
+                let login_tok = a.redeem("${a.redirect_uri()}?code=c1&state=${st}")?
+                assert login_tok.access.reveal() == "init-tok"
+
+                // 2. Logout does not attach resource-owner Bearer token to revoke_url.
+                Store.save("acct", Token { access: Secret.new("must-not-leak-to-revoke"), refresh: .Some(Secret.new("rt-1")), expires: .Some(future) })?
+                logout(prov, "acct")?
+                assert srv.requests()[1].header("Authorization") is .None
+
+                // 3. Expired token() inside Authorized refreshes without self-deadlock.
+                Store.save("acct", Token { access: Secret.new("old-exp"), refresh: .Some(Secret.new("rt-exp")), expires: .Some(expired) })?
+                let refreshed = token(prov, "acct")?
+                assert refreshed.access.reveal() == "refreshed-tok"
+
+                // 4. Protected API endpoint on the same origin still receives Bearer token.
+                let api_resp = http.Client.get(srv.url("/api/v1/me"))?
+                assert api_resp.status == 200u16
+                assert srv.requests()[3].header("Authorization") == .Some("Bearer refreshed-tok")
+            }
+        }?
+    }
+}
+
+test "FileStore recovers from crash-leftover probe.lock, rejects FIFO store file, and rejects wrong-typed fields" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-probe-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"fresh-after-probe\",\"refresh_token\":\"rt-2\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(sp) } {
+                Store.save("acct", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                // Simulate a crash leaving behind `<path>.probe.lock`.
+                std.sys.write_text("${sp}.probe.lock", "")?
+                let tok = token(prov, "acct")?
+                assert tok.access.reveal() == "fresh-after-probe"
+                assert srv.request_count() == 1u64
+            }
+        }?
+
+        // Planted FIFO at store path fails immediately with Error.Store instead of blocking.
+        let fifo_store = tmp.join("fifo-auth.json")?
+        let mk = std.sys.command("mkfifo")
+        mk.args = [fifo_store.clone()]
+        let mk_res = try std.sys.Process.run_status(mk)
+        if mk_res is .Ok(st) && st.status is .Code { code: 0u8 } {
+            provide { FileStore(fifo_store) } {
+                let res = try Store.load("acct")
+                assert res is .Err(.Store { path, .. }) && path == fifo_store
+            }
+        }
+
+        // Wrong-typed refresh_token or scope fails Error.Store rather than silently dropping fields.
+        let bad_rt = tmp.join("bad-rt.json")?
+        std.sys.write_text(bad_rt, "{\"login\":1,\"accounts\":{\"a\":{\"access_token\":\"ok\",\"refresh_token\":123}}}")?
+        provide { FileStore(bad_rt) } {
+            assert (try Store.load("a")) is .Err(.Store { .. })
+        }
+        let bad_sc = tmp.join("bad-sc.json")?
+        std.sys.write_text(bad_sc, "{\"login\":1,\"accounts\":{\"a\":{\"access_token\":\"ok\",\"scope\":[\"read\"]}}}")?
+        provide { FileStore(bad_sc) } {
+            assert (try Store.load("a")) is .Err(.Store { .. })
+        }
+    }
+}
+
+test "renew fires only one refresh for coalesced callers even when server returns the same access_token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"same-tok\",\"refresh_token\":\"rt-2\",\"expires_in\":3600}" },
+            json_reply(200u16, "{\"access_token\":\"extra-should-not-fire\",\"refresh_token\":\"rt-3\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("acct", Token { access: Secret.new("same-tok"), refresh: .Some(Secret.new("rt-1")) })?
+                scope {
+                    let tasks = Vec.new_linear<std.tasks.Task<Result<Token, Error>, std.tasks.NoError>>()
+                    for _ in 0u64..4u64 {
+                        tasks.push_linear(fork { try renew(prov, "acct", Secret.new("same-tok")) })
+                    }
+                    let arrived = srv.wait_requests(1u64)
+                    srv.release()
+                    tasks.drain_with { move t =>
+                        let r = std.tasks.Task.join_ok(move t)
+                        assert r is .Ok(tok) && tok.access.reveal() == "same-tok"
+                    }
+                    assert arrived
+                }
+                assert srv.request_count() == 1u64
+            }
+        }?
+    }
+}
+
+test "redaction covers lowercase percent-encoding and Basic auth credentials, and protocol/listener edge cases hold" {
+    // Lowercase percent-encoding redaction.
+    let sec = "rt/77+secret-val"
+    let lower_echo = "server rejected rt%2f77%2bsecret-val"
+    let cleaned = redact_text(lower_echo, [sec])
+    assert !cleaned.contains("rt%2f77%2bsecret-val") && cleaned.contains("<secret>")
+
+    // Basic auth base64 credential redaction.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let b64 = std.enc.base64_str(std.bytes.of_str("cid:my-basic-secret-99").view_of(), .Standard)
+        with_scripted_server([
+            json_reply(401u16, "{\"error\":\"invalid_client\",\"error_description\":\"rejected Basic ${b64}\"}"),
+        ]) { srv =>
+            let prov = Provider {
+                token_url: srv.url("/token"),
+                client_id: "cid",
+                client_secret: .Some(Secret.new("my-basic-secret-99")),
+                secret_in: .Basic,
+            }
+            let res = try refresh_token_request(prov, Secret.new("rt-1"))
+            assert res is .Err(e) && !std.text.show(e).contains(b64) && std.text.show(e).contains("<secret>")
+        }?
+    }
+
+    // require_iss=true with empty issuer is rejected as InvalidConfig.
+    let bad_prov = Provider { token_url: "https://a.test/t", authorize_url: "https://a.test/a", client_id: "c", require_iss: true }
+    assert (try validate_provider_urls(bad_prov)) is .Err(.InvalidConfig { .. })
+
+    // Device verification_uri_complete allows SPA hash fragments; insecure device URL returns Error.Protocol.
+    let dev_ok = parse_device_auth_response(
+        200u16,
+        "{\"device_code\":\"dc1\",\"user_code\":\"ABCD\",\"verification_uri\":\"https://auth.example.test/#/device\",\"verification_uri_complete\":\"https://auth.example.test/#/activate?code=ABCD\",\"expires_in\":300}",
+        [],
+    )?
+    assert dev_ok.verification_uri_complete == .Some("https://auth.example.test/#/activate?code=ABCD")
+    let dev_bad = try parse_device_auth_response(
+        200u16,
+        "{\"device_code\":\"dc1\",\"user_code\":\"ABCD\",\"verification_uri\":\"http://plain.example.test/dev\",\"expires_in\":300}",
+        [],
+    )
+    assert dev_bad is .Err(.Protocol { .. })
+
+    // IPv6 Origin matching without brackets, port-80 Host header, valueless duplicate state, Discovery.Show auth methods.
+    let manual_v6 = Origin { scheme: "https", host: "::1", port: 8443u16 }
+    assert origin_matches_url([manual_v6], "https://[::1]:8443/v1")
+    assert is_valid_listener_host("localhost", .Localhost, 80u16)
+    assert is_valid_listener_host("127.0.0.1", .Ip, 80u16)
+    let dup_valueless = evaluate_callback_request(
+        "GET /cb?state&state=S1&code=c1 HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        false,
+        CallbackExpect { host: .Ip, port: 9999u16, path: "/cb", state: "S1", issuer: "", app_name: "App" },
+    )
+    assert dup_valueless.outcome is .None
+    let disc = Discovery { issuer: "https://a.test", token_url: "https://a.test/t", token_endpoint_auth_methods: ["client_secret_basic"] }
+    assert std.text.show(disc).contains("client_secret_basic")
+
+    // Cancelled logout returns Error.Cancelled consistently on MemoryStore and keeps record intact.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([.Hang]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("acc"), refresh: .Some(Secret.new("rt")) })?
+                let box = std.sync.Mutex.new<Option<Result<(), Error>>>(.None)
+                defer { let _ = std.sync.Mutex.into_inner(move box) }
+                let did_to = try {
+                    with_timeout(std.time.millis(60)) {
+                        let r = try logout(prov, "a")
+                        record_unit_res(box, move r)
+                        false
+                    }
+                } catch {
+                    std.tasks.Timeout {} => true
+                }
+                srv.release()
+                assert did_to && box.with { mut o => o is .Some(.Err(.Cancelled)) }
+                assert Store.load("a")? is .Some(_)
+            }
+        }?
+    }
+
+    // Wildcard 0.0.0.0 listener on p1 causes callback_bind to fall back to p2 instead of overlapping.
+    provide { std.sys.Host } {
+        let wild = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 0u16),
+            std.sys.ListenOptions { reuse_addr: true },
+        )?
+        let p1 = match try std.sys.Net.local_port(wild) {
+            .Ok(p) => p
+            .Err(e) => { srv_fd_close(move wild); fail e }
+        }
+        defer srv_fd_close(move wild)
+        let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let p2 = match try std.sys.Net.local_port(probe) {
+            .Ok(p) => p
+            .Err(e) => { srv_fd_close(move probe); fail e }
+        }
+        srv_fd_close(move probe)
+        let cb = callback_bind(Redirect { host: .Localhost, ports: [p1, p2], path: "/auth/callback" })?
+        let bound_p = cb.port
+        callback_close(move cb)
+        assert bound_p == p2
+    }
+}

@@ -310,7 +310,52 @@ priv fn is_unsafe_char(ch: u32) -> bool {
         || (ch >= 0x2066u32 && ch <= 0x2069u32)
 }
 
-/// Sanitizes `text` and replaces any non-empty secret (and its URL/form-encoded forms) with `<secret>`.
+priv fn ascii_hex_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'F' { b + 32u8 } else { b }
+}
+
+priv fn match_percent_at(hay: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > hay.len() { return false }
+    let i: u64 = 0u64
+    while i < needle.len() {
+        let nb = needle.byte(i)
+        let hb = hay.byte(pos + i)
+        if nb == '%' && i + 2u64 < needle.len() {
+            if hb != '%'
+                || ascii_hex_lower(hay.byte(pos + i + 1u64)) != ascii_hex_lower(needle.byte(i + 1u64))
+                || ascii_hex_lower(hay.byte(pos + i + 2u64)) != ascii_hex_lower(needle.byte(i + 2u64))
+            {
+                return false
+            }
+            i += 3u64
+        } else {
+            if hb != nb { return false }
+            i += 1u64
+        }
+    }
+    true
+}
+
+/// Replaces every occurrence of percent-encoded `needle` in `text`, matching `%HH` hex digits case-insensitively.
+priv fn replace_percent_encoded(text: str, needle: str) -> str {
+    if needle.is_empty() || text.len() < needle.len() { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0u64
+    let matched = false
+    while i < text.len() {
+        if match_percent_at(text, i, needle) {
+            out.push_str("<secret>")
+            i += needle.len()
+            matched = true
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1u64
+        }
+    }
+    if matched { out.to_str() ?? text.clone() } else { text.clone() }
+}
+
+/// Sanitizes `text` and replaces any non-empty secret (and its raw or percent-encoded forms, uppercase or lowercase hex) with `<secret>`.
 priv fn redact_text(text: str, secrets: [str]) -> str {
     let out = sanitize_text(text)
     for sec in secrets {
@@ -321,14 +366,10 @@ priv fn redact_text(text: str, secrets: [str]) -> str {
         }
         let form_sec = ""
         std.enc.push_percent(mut form_sec, sec, .Form)
-        if !form_sec.is_empty() && out.contains(form_sec) {
-            out = out.replace(form_sec, "<secret>")
-        }
+        out = replace_percent_encoded(out, form_sec)
         let comp_sec = ""
         std.enc.push_percent(mut comp_sec, sec, .Component)
-        if !comp_sec.is_empty() && out.contains(comp_sec) {
-            out = out.replace(comp_sec, "<secret>")
-        }
+        out = replace_percent_encoded(out, comp_sec)
     }
     out
 }

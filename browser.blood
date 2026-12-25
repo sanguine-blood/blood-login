@@ -194,7 +194,11 @@ pub fn Attempt.port(a: Attempt) -> u16 {
 }
 
 /// Runs the single token exchange for `a` so concurrent `wait` and `redeem` share one exchange and one result.
-priv fn attempt_finish(a: Attempt, move code_res: Result<Secret, Error>) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
+priv fn attempt_finish(
+    a: Attempt,
+    move code_res: Result<Secret, Error>,
+    wake_waiter: bool,
+) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
     let should_run = a.shared.with { mut st =>
         if st.outcome is .Some(_) || st.exchanging {
             false
@@ -204,6 +208,10 @@ priv fn attempt_finish(a: Attempt, move code_res: Result<Secret, Error>) -> Toke
         }
     }
     if should_run {
+        if wake_waiter {
+            // Wake any concurrent `wait()` only AFTER claiming exchange ownership so a cancelled `wait()` cannot race and poison this exchange.
+            let _ = a.wake.try_send(code_res.clone())
+        }
         let final_res: Result<Token, Error> = match move code_res {
             .Ok(code) => try exchange_code(a.provider, code, a.listener.redirect_uri, a.pkce.verifier, a.options.token_timeout_ms)
             .Err(err) => .Err(err)
@@ -216,6 +224,9 @@ priv fn attempt_finish(a: Attempt, move code_res: Result<Secret, Error>) -> Toke
     }
     // Wait for the winner's exchange to finish.
     let _ = a.finished.wait_cancel(.None)
+    if std.tasks.scope_cancelled() {
+        fail Error.Cancelled
+    }
     let saved = a.shared.with { mut st => st.outcome.clone() }
     match saved {
         .Some(res) => res?
@@ -237,7 +248,12 @@ pub fn Attempt.wait(a: Attempt) -> Token needs { http.Client, std.sys.Net, std.s
         a.wake,
         a.provider.require_iss,
     )
-    attempt_finish(a, move code_res)?
+    // Local wait timeouts or scope cancellations must NOT seal `Attempt`, so a later `Attempt.redeem` can still succeed.
+    match code_res {
+        .Err(.Cancelled) => fail Error.Cancelled
+        .Err(.TimedOut { detail }) => fail Error.TimedOut { detail: detail.clone() }
+        _ => attempt_finish(a, move code_res, false)?
+    }
 }
 
 /// Accepts a callback URL copied from a browser's address bar, validates it with the same checks as the listener, ends any concurrent `wait`, and exchanges the code for a `Token`.
@@ -280,9 +296,7 @@ pub fn Attempt.redeem(a: Attempt, callback_url: str) -> Token needs { http.Clien
     let .Some(code_res) = evaluate_callback_query(query, a.state, a.provider.issuer, a.provider.require_iss) else {
         fail Error.Protocol { detail: "callback URL state does not match this login" }
     }
-    // Wake any concurrent `wait()` so it stops listening immediately.
-    let _ = a.wake.try_send(code_res.clone())
-    attempt_finish(a, move code_res)?
+    attempt_finish(a, move code_res, true)?
 }
 
 /// Closes the loopback listener and releases resources held by `a`.

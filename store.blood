@@ -14,23 +14,23 @@ pub shareable service Store {
     /// Atomically reads the current record for `account`, runs `change`, applies its decision, and returns the record now stored.
     fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error };
     /// Checks that the store can be written before spending a refresh token.
-    fn check_writable() fails { Error } { () }
+    priv fn check_writable() fails { Error } { () }
     /// Acquires a per-account refresh lock without holding the store lock. Returns an opaque handle to pass to `unlock_refresh`.
-    fn lock_refresh(_account: str) -> u64 fails { Error } { 0u64 }
+    priv fn lock_refresh(_account: str) -> u64 fails { Error } { 0u64 }
     /// Releases a lock acquired via `lock_refresh`.
-    fn unlock_refresh(_handle: u64) { () }
+    priv fn unlock_refresh(_handle: u64) { () }
     /// Registers a caller in the in-process single-flight refresh table for `account`.
     /// Returns `> 0` if the caller is the leader, or `0` if queued as a follower on `sink`.
-    fn refresh_join(_account: str, move sink: std.sync.Sink<Result<Token, Error>>) -> u64 {
+    priv fn refresh_join(_account: str, move sink: std.sync.Sink<FlightResult>) -> u64 {
         std.sync.Sink.release(move sink)
         1u64
     }
     /// Completes an in-process single-flight refresh and delivers `outcome` to all waiting followers.
-    fn refresh_finish(_flight_id: u64, _outcome: Result<Token, Error>) { () }
+    priv fn refresh_finish(_flight_id: u64, _outcome: FlightResult) { () }
     /// Returns the original refusal reason if `rt` was previously rejected for `account` with a `login_needed` error.
-    fn is_refresh_dead(_account: str, _rt: Secret) -> Option<str> { .None }
+    priv fn is_refresh_dead(_account: str, _rt: Secret) -> Option<str> { .None }
     /// Marks `rt` as rejected for `account` with `reason` so it is never sent again.
-    fn mark_refresh_dead(_account: str, _rt: Secret, _reason: str) { () }
+    priv fn mark_refresh_dead(_account: str, _rt: Secret, _reason: str) { () }
 }
 
 priv struct RefreshLockTable {
@@ -184,20 +184,26 @@ priv fn decode_account_entry(name: str, val: std.json.Value, display_path: str) 
         .Some(a) if !a.is_empty() => a
         _ => fail Error.Store { path: display_path.clone(), detail: "account entry missing access_token" }
     }
-    let refresh: Option<Secret> = match json_obj_str(ks, vs, "refresh_token") {
-        .Some(r) if !r.is_empty() => .Some(Secret.new(r))
-        _ => .None
+    let refresh: Option<Secret> = match json_obj_get(ks, vs, "refresh_token") {
+        .None | .Some(.Null) => .None
+        .Some(.Str { value }) => if value.is_empty() { .None } else { .Some(Secret.new(value)) }
+        _ => fail Error.Store { path: display_path.clone(), detail: "refresh_token must be a string" }
     }
-    let kind = match json_obj_str(ks, vs, "token_type") {
-        .Some(t) if std.text.eq_ignore_ascii_case(t, "bearer") || t.is_empty() => "Bearer"
-        .Some(t) => t
-        .None => "Bearer"
+    let kind = match json_obj_get(ks, vs, "token_type") {
+        .None | .Some(.Null) => "Bearer"
+        .Some(.Str { value }) if std.text.eq_ignore_ascii_case(value, "bearer") || value.is_empty() => "Bearer"
+        .Some(.Str { value }) => value
+        _ => fail Error.Store { path: display_path.clone(), detail: "token_type must be a string" }
     }
     let scopes: Vec<str> = []
-    if json_obj_str(ks, vs, "scope") is .Some(sc) {
-        for part in sc.split(" ") {
-            if !part.is_empty() { scopes.push(part.clone()) }
+    match json_obj_get(ks, vs, "scope") {
+        .None | .Some(.Null) => ()
+        .Some(.Str { value }) => {
+            for part in value.split(" ") {
+                if !part.is_empty() { scopes.push(part.clone()) }
+            }
         }
+        _ => fail Error.Store { path: display_path.clone(), detail: "scope must be a string" }
     }
     let expires: Option<std.time.Timestamp> = match json_obj_get(ks, vs, "expires_at") {
         .None | .Some(.Null) => .None
@@ -277,11 +283,17 @@ priv fn encode_store_doc(doc: StoreDoc) -> Vec<u8> {
 }
 
 priv fn read_store_doc(resolved: str, display_path: str) -> StoreDoc needs { std.sys.Fs } fails { Error } {
-    let exists = (try std.sys.Fs.exists(resolved)).ok() ?? false
-    if !exists { return StoreDoc {} }
-    let raw_opt: Option<str> = try std.sys.Fs.read_text(resolved)
-    let .Some(raw) = move raw_opt else {
-        fail Error.Store { path: display_path.clone(), detail: "failed to read token store" }
+    let raw_res = try std.sys.Fs.read_regular_bounded(resolved, 16_777_216u64)
+    let raw_bytes = match move raw_res {
+        .Ok(b) => move b
+        .Err(e) => {
+            if e.kind is .NotFound { return StoreDoc {} }
+            fail Error.Store { path: display_path.clone(), detail: "failed to read token store: ${io_kind_detail(e)}" }
+        }
+    }
+    let raw = match try raw_bytes.to_str() {
+        .Ok(s) => move s
+        .Err(_) => fail Error.Store { path: display_path.clone(), detail: "token store contains invalid UTF-8" }
     }
     let root = match try std.json.decode<std.json.Value>(raw) {
         .Ok(v) => move v
@@ -391,18 +403,23 @@ priv fn file_store_check_writable(path: str) needs { std.sys.Fs, std.tasks.Tasks
     let lock_fd = acquire_lock("${resolved}.lock", path)?
     defer unlock_and_close(move lock_fd)
     let _ = read_store_doc(resolved, path)?
-    // Probe directory writability with a 0600 sibling file first so a read-only directory fails without mutating an existing store file's mode.
+    // Remove any crash-leftover probe file while `${resolved}.lock` is held, then verify directory writability with a 0600 regular file without mutating the store file's mode.
     let probe = "${resolved}.probe.lock"
-    let pfd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe), .ReadWriteCreateNew, 0o600u32) {
+    std.sys.Fs.remove(probe) ?? ()
+    let pfd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe), .ReadWriteCreateNoFollow, 0o600u32) {
         .Ok(f) => move f
         .Err(e) => fail Error.Store { path: path.clone(), detail: "store is not writable: ${io_kind_detail(e)}" }
     }
+    let is_reg = (try std.sys.Fs.stat_fd(pfd)) is .Ok(st) && st.kind == .File
     std.sys.Fs.close_quiet(move pfd)
+    if !is_reg {
+        fail Error.Store { path: path.clone(), detail: "store probe path is not a regular file" }
+    }
     std.sys.Fs.remove(probe) ?? ()
 }
 
 /// File-backed `Store` storing accounts in one 0600 JSON file at `path`.
-/// Lock files appear beside the resolved target as `<path>.lock` and `<path>.refresh-<hash>.lock`; atomic writes stage a sibling `.<leaf>.blood-tmp-<pid>-<n>`.
+/// Sibling files beside the resolved target are `<path>.lock`, `<path>.refresh-<hash>.lock`, `<path>.probe.lock`, and atomic write temp files `.<leaf>.blood-tmp-<pid>-<n>`.
 pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
     let refresh_locks: std.sync.Mutex<RefreshLockTable> = std.sync.Mutex.new(RefreshLockTable {})
     let refresh_hub: std.sync.Mutex<RefreshHub> = std.sync.Mutex.new(RefreshHub {})
@@ -481,10 +498,10 @@ pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
         if raw_opt is .Some(raw) { unlock_and_close(std.os.from_raw(raw)) }
     }
 
-    fn refresh_join(account: str, move sink: std.sync.Sink<Result<Token, Error>>) -> u64 {
+    fn refresh_join(account: str, move sink: std.sync.Sink<FlightResult>) -> u64 {
         hub_join(refresh_hub, account, move sink)
     }
-    fn refresh_finish(flight_id: u64, outcome: Result<Token, Error>) {
+    fn refresh_finish(flight_id: u64, outcome: FlightResult) {
         hub_finish(refresh_hub, flight_id, outcome)
     }
     fn is_refresh_dead(account: str, rt: Secret) -> Option<str> {

@@ -94,6 +94,7 @@ test "device flow supports Google verification_url and HTTP 428 pending, and end
                 try device(prov)
             }
             assert res == .Err(.Expired)
+            assert srv.request_count() == 2u64
         }?
 
         // Reaching expires_in deadline -> Error.Expired without polling forever.
@@ -110,6 +111,7 @@ test "device flow supports Google verification_url and HTTP 428 pending, and end
                 try device(prov)
             }
             assert res == .Err(.Expired)
+            assert srv.request_count() == 3u64
         }?
     }
 }

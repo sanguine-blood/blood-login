@@ -120,7 +120,7 @@ test "discover rejects mismatched issuer, missing endpoints, insecure endpoints,
                     st.replies[0] = .Response { status, headers: headers.clone(), body: body.replace("__ISSUER__", issuer) }
                 }
             }
-            assert (try discover(issuer)) is .Err(.InvalidConfig { .. })
+            assert (try discover(issuer)) is .Err(.Protocol { .. })
         }?
 
         // Redirect refused.
