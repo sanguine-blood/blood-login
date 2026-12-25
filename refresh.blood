@@ -287,11 +287,16 @@ priv fn handle_failed_refresh_atomic(
     } catch {
         std.tasks.Timeout {} => .Err(Error.TimedOut { detail: "timed out waiting for store lock" })
     }
-    if check_res is .Ok(latest_opt) {
-        match latest_opt {
+    match check_res {
+        .Ok(latest_opt) => match latest_opt {
             .None => return FlightResult { outcome: .Err(Error.LoginNeeded { account: account.clone(), reason: "signed out during refresh" }) }
             .Some(latest) if latest != replaced_tok => return FlightResult { outcome: .Ok(latest) }
             .Some(_) => ()
+        }
+        .Err(_) => {
+            if !login_reason.is_empty() {
+                Store.mark_refresh_dead(account, rt, login_reason)
+            }
         }
     }
     let final_err = if !login_reason.is_empty() {

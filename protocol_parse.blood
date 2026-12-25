@@ -236,7 +236,28 @@ priv fn is_secret_json_key(k: str) -> bool {
     k == "access_token" || k == "refresh_token" || k == "id_token" || k == "device_code"
 }
 
-/// Collects every non-empty string value across all four secret JSON fields (including duplicate keys) plus `base`.
+priv fn collect_json_value_secrets(val: std.json.Value, mut out: Vec<str>) {
+    match val {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                if is_secret_json_key(keys[i]) && values[i] is .Str { value } && !value.is_empty() {
+                    out.push(value.clone())
+                } else {
+                    collect_json_value_secrets(values[i], mut out)
+                }
+            }
+        }
+        .List { items } => {
+            for item in items.view_of() {
+                collect_json_value_secrets(item, mut out)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Collects every non-empty string value across all four secret JSON fields recursively throughout the decoded JSON tree (including nested error objects, arrays, and duplicate keys) plus `base`.
 priv fn collect_all_response_secrets(ks: [str], vs: [std.json.Value], base: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for s in base {
@@ -246,6 +267,8 @@ priv fn collect_all_response_secrets(ks: [str], vs: [std.json.Value], base: [str
     for i in 0u64..n {
         if is_secret_json_key(ks[i]) && vs[i] is .Str { value } && !value.is_empty() {
             out.push(value.clone())
+        } else {
+            collect_json_value_secrets(vs[i], mut out)
         }
     }
     out

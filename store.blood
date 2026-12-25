@@ -428,9 +428,11 @@ priv fn file_store_check_writable(path: str) needs { std.sys.Fs, std.tasks.Tasks
     let lock_fd = acquire_lock("${resolved}.lock", path)?
     defer unlock_and_close(move lock_fd)
     let _ = read_store_doc(resolved, path)?
-    // Remove any crash-leftover probe file while `${resolved}.lock` is held, then verify directory writability with a 0600 regular file without mutating the store file's mode.
+    // Remove any crash-leftover probe file while `${resolved}.lock` is held (failing on any error other than NotFound so a stale probe inside a read-only directory cannot bypass the preflight), then verify directory writability with a 0600 regular file without mutating the store file's mode.
     let probe = "${resolved}.probe.lock"
-    std.sys.Fs.remove(probe) ?? ()
+    if (try std.sys.Fs.remove(probe)) is .Err(e) && !(e.kind is .NotFound) {
+        fail Error.Store { path: path.clone(), detail: "store is not writable: ${io_kind_detail(e)}" }
+    }
     let pfd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe), .ReadWriteCreateNoFollow, 0o600u32) {
         .Ok(f) => move f
         .Err(e) => fail Error.Store { path: path.clone(), detail: "store is not writable: ${io_kind_detail(e)}" }
@@ -440,7 +442,9 @@ priv fn file_store_check_writable(path: str) needs { std.sys.Fs, std.tasks.Tasks
     if !is_reg {
         fail Error.Store { path: path.clone(), detail: "store probe path is not a regular file" }
     }
-    std.sys.Fs.remove(probe) ?? ()
+    if (try std.sys.Fs.remove(probe)) is .Err(e) {
+        fail Error.Store { path: path.clone(), detail: "store is not writable: ${io_kind_detail(e)}" }
+    }
 }
 
 /// File-backed `Store` storing accounts in one 0600 JSON file at `path`.
