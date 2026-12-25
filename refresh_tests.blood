@@ -286,9 +286,7 @@ test "cancelled refresh finishes and saves token, cancelled follower returns at 
             let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
             provide { FileStore(store_path) } {
                 Store.save("shield", Token { access: Secret.new("old-sh"), refresh: .Some(Secret.new("rt-sh1")), expires: .Some(expired) })?
-                // 1a. Leader scope cancelled while server is still holding the response ->
-                //     cancel-detector releases the server only AFTER the scope is cancelled,
-                //     and the shielded refresh still finishes and saves the new token to disk!
+                // 1a. Leader scope cancelled while server is still holding the response: cancel-detector releases the server only after the scope is cancelled, and the shielded refresh still finishes and saves the new token to disk.
                 let never_set = std.sync.WaitFlag.new()
                 defer std.sync.WaitFlag.close(move never_set)
                 let cancel_seen = std.sync.WaitFlag.new()

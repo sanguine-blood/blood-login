@@ -168,6 +168,10 @@ test "FileStore supports arbitrary account names and atomic update" {
     }
 }
 
+priv fn record_unit_res(box: std.sync.Mutex<Option<Result<(), Error>>>, move r: Result<(), Error>) {
+    box.with { mut o => o = .Some(move r) }
+}
+
 test "FileStore serializes concurrent writers across tasks and processes" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("blood-login-conc-")?
@@ -192,9 +196,7 @@ test "FileStore serializes concurrent writers across tasks and processes" {
                 assert Store.load("task-$i")? is .Some(t) && t.access.reveal() == "val-$i"
             }
 
-            // Cross-process lock test: a second OS process acquires an exclusive flock on `<path>.lock`,
-            // signals readiness over a loopback TCP connection (no sleep), waits for our release byte,
-            // and unlocks. Meanwhile we verify cancellation while waiting and completion after unlock.
+            // Cross-process lock test: a second OS process acquires an exclusive flock on `<path>.lock`, signals readiness over a loopback TCP connection (no sleep), waits for our release byte, and unlocks. Meanwhile we verify cancellation while waiting and completion after unlock.
             let lock_path = "${path}.lock"
             let sig_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
             let sig_port = match try std.sys.Net.local_port(sig_listener) {
@@ -219,15 +221,19 @@ test "FileStore serializes concurrent writers across tasks and processes" {
                 let conn_ok = match move sig_conn {
                     .Ok(conn) => {
                         defer srv_fd_close(move conn)
-                        // Cancellation while waiting for the lock must fail with Error.Cancelled promptly.
-                        let cancelled_res = try {
+                        // Cancellation while waiting for the lock must cause Store.save itself to fail with Error.Cancelled promptly.
+                        let inner_cancel = std.sync.Mutex.new<Option<Result<(), Error>>>(.None)
+                        defer { let _ = std.sync.Mutex.into_inner(move inner_cancel) }
+                        let did_timeout = try {
                             with_timeout(std.time.millis(120)) {
-                                try Store.save("cancel-acct", Token { access: Secret.new("v") })
+                                let r = try Store.save("cancel-acct", Token { access: Secret.new("v") })
+                                record_unit_res(inner_cancel, move r)
+                                false
                             }
                         } catch {
-                            std.tasks.Timeout {} => Result<(), Error>.Err(.Cancelled)
+                            std.tasks.Timeout {} => true
                         }
-                        assert cancelled_res is .Err(.Cancelled)
+                        assert did_timeout && inner_cancel.with { mut o => o is .Some(.Err(.Cancelled)) }
 
                         // Start a real save that waits for the other process to unlock.
                         let writer = fork {

@@ -1,7 +1,7 @@
 /// Shareable token store service and file-backed implementation.
 namespace login
 
-/// Shareable token store. Programs provide `FileStore(path)` or a custom layer.
+/// Shareable token store. Programs provide `FileStore(path)`, `MemoryStore()`, or a custom layer wrapped with `CoordinatedStore()`.
 pub shareable service Store {
     /// Loads the stored token for `account`, or `.None` if absent.
     fn load(account: str) -> Option<Token> fails { Error };
@@ -27,10 +27,10 @@ pub shareable service Store {
     }
     /// Completes an in-process single-flight refresh and delivers `outcome` to all waiting followers.
     fn refresh_finish(_flight_id: u64, _outcome: Result<Token, Error>) { () }
-    /// Returns `true` if `rt` was previously rejected for `account` with a `login_needed` error.
-    fn is_refresh_dead(_account: str, _rt: Secret) -> bool { false }
-    /// Marks `rt` as rejected for `account` so it is never sent again.
-    fn mark_refresh_dead(_account: str, _rt: Secret) { () }
+    /// Returns the original refusal reason if `rt` was previously rejected for `account` with a `login_needed` error.
+    fn is_refresh_dead(_account: str, _rt: Secret) -> Option<str> { .None }
+    /// Marks `rt` as rejected for `account` with `reason` so it is never sent again.
+    fn mark_refresh_dead(_account: str, _rt: Secret, _reason: str) { () }
 }
 
 priv struct RefreshLockTable {
@@ -44,6 +44,23 @@ priv fn close_refresh_locks(move tbl: std.sync.Mutex<RefreshLockTable>) needs { 
         let fd = std.os.from_raw(entry.1)
         std.sys.Fs.lock(fd, .Unlock) ?? ()
         std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn io_kind_detail(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected end of file"
+        .WouldBlock => "would block"
+        .Other { code } => "os error $code"
     }
 }
 
@@ -64,7 +81,7 @@ priv fn resolve_store_path(path: str) -> str needs { std.sys.Fs } fails { Error 
             .Ok(st) if st.kind == .Symlink => {
                 let target = match try std.sys.Fs.read_link(cur) {
                     .Ok(t) => move t
-                    .Err(_) => fail Error.Store { path: path.clone(), detail: "failed to read symbolic link" }
+                    .Err(e) => fail Error.Store { path: path.clone(), detail: "failed to read symbolic link: ${io_kind_detail(e)}" }
                 }
                 if target.starts_with("/") {
                     cur = target
@@ -75,7 +92,7 @@ priv fn resolve_store_path(path: str) -> str needs { std.sys.Fs } fails { Error 
             }
             .Ok(_) => return cur
             .Err(e) if e.kind is .NotFound => return cur
-            .Err(_) => fail Error.Store { path: path.clone(), detail: "failed to inspect store path" }
+            .Err(e) => fail Error.Store { path: path.clone(), detail: "failed to inspect store path: ${io_kind_detail(e)}" }
         }
     }
     fail Error.Store { path: path.clone(), detail: "too many symbolic links" }
@@ -98,7 +115,7 @@ priv fn create_dir_chain_0700(dir: str, display_path: str) needs { std.sys.Fs } 
             fail Error.Store { path: display_path.clone(), detail: "parent path is not a directory" }
         }
         .Err(e) if e.kind is .NotFound => ()
-        .Err(_) => fail Error.Store { path: display_path.clone(), detail: "cannot access parent directory" }
+        .Err(e) => fail Error.Store { path: display_path.clone(), detail: "cannot access parent directory: ${io_kind_detail(e)}" }
     }
     let up = (try std.path.parent(dir)).ok() ?? ""
     if !up.is_empty() && up != dir && up != "/" && up != "." {
@@ -107,17 +124,20 @@ priv fn create_dir_chain_0700(dir: str, display_path: str) needs { std.sys.Fs } 
     match try std.sys.Fs.create_dir_mode(dir, 0o700u32) {
         .Ok(_) => ()
         .Err(e) if e.kind is .Exists => ()
-        .Err(_) => fail Error.Store { path: display_path.clone(), detail: "failed to create store directory" }
+        .Err(e) => fail Error.Store { path: display_path.clone(), detail: "failed to create store directory: ${io_kind_detail(e)}" }
     }
 }
 
-/// Acquires an exclusive advisory lock on `lock_path`, yielding between attempts and ending on scope cancellation.
+/// Acquires an exclusive advisory lock on `lock_path`, rejecting non-regular files, yielding between attempts, and ending on scope cancellation.
 priv fn acquire_lock(lock_path: str, display_path: str) -> std.os.Fd needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600u32) {
         .Ok(f) => move f
-        .Err(_) => fail Error.Store { path: display_path.clone(), detail: "failed to open lock file" }
+        .Err(e) => fail Error.Store { path: display_path.clone(), detail: "store is not writable (lock file: ${io_kind_detail(e)})" }
     }
     errdefer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) && st.kind != .File {
+        fail Error.Store { path: display_path.clone(), detail: "lock path is not a regular file" }
+    }
     let delay_ms: i64 = 2i64
     loop {
         if std.tasks.scope_cancelled() {
@@ -133,7 +153,7 @@ priv fn acquire_lock(lock_path: str, display_path: str) -> std.os.Fd needs { std
                     delay_ms = std.num.min<i64>(20i64, delay_ms * 2i64)
                 }
             }
-            .Err(_) => fail Error.Store { path: display_path.clone(), detail: "failed to acquire file lock" }
+            .Err(e) => fail Error.Store { path: display_path.clone(), detail: "failed to acquire file lock: ${io_kind_detail(e)}" }
         }
     }
 }
@@ -199,14 +219,7 @@ priv fn decode_account_entry(name: str, val: std.json.Value, display_path: str) 
     }
     AccountEntry {
         name: name.clone(),
-        token: Token {
-            access: Secret.new(access),
-            refresh,
-            id: .None,
-            kind,
-            scopes,
-            expires,
-        },
+        token: Token { access: Secret.new(access), refresh, id: .None, kind, scopes, expires },
         extras,
     }
 }
@@ -265,9 +278,7 @@ priv fn encode_store_doc(doc: StoreDoc) -> Vec<u8> {
 
 priv fn read_store_doc(resolved: str, display_path: str) -> StoreDoc needs { std.sys.Fs } fails { Error } {
     let exists = (try std.sys.Fs.exists(resolved)).ok() ?? false
-    if !exists {
-        return StoreDoc {}
-    }
+    if !exists { return StoreDoc {} }
     let raw_opt: Option<str> = try std.sys.Fs.read_text(resolved)
     let .Some(raw) = move raw_opt else {
         fail Error.Store { path: display_path.clone(), detail: "failed to read token store" }
@@ -305,23 +316,30 @@ priv fn read_store_doc(resolved: str, display_path: str) -> StoreDoc needs { std
     StoreDoc { top_extras, accounts }
 }
 
-priv fn write_store_doc_0600(resolved: str, display_path: str, doc: StoreDoc) needs { std.sys.Fs } fails { Error } {
-    let bytes = encode_store_doc(doc)
-    defer std.crypto.Wipe.wipe_in_place(mut bytes)
-    // `Fs.write` preserves the existing mode of a regular file, so tighten loose modes to 0600 first.
+priv fn enforce_mode_0600(resolved: str, display_path: str) needs { std.sys.Fs } fails { Error } {
     if (try std.sys.Fs.lstat(resolved)) is .Ok(st) && st.kind == .File && (st.mode & 0o777u16) != 0o600u16 {
         let fd = match try std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) {
             .Ok(f) => move f
-            .Err(_) => fail Error.Store { path: display_path.clone(), detail: "failed to open store to enforce 0600 mode" }
+            .Err(e) => fail Error.Store { path: display_path.clone(), detail: "failed to enforce 0600 mode: ${io_kind_detail(e)}" }
         }
         defer std.sys.Fs.close_quiet(move fd)
-        if (try std.sys.set_file_mode(fd, 0o600u32)) is .Err(_) {
-            fail Error.Store { path: display_path.clone(), detail: "failed to set store mode to 0600" }
+        if (try std.sys.set_file_mode(fd, 0o600u32)) is .Err(e) {
+            fail Error.Store { path: display_path.clone(), detail: "failed to set store mode to 0600: ${io_kind_detail(e)}" }
         }
     }
-    if (try std.sys.Fs.write(resolved, bytes)) is .Err(_) {
-        fail Error.Store { path: display_path.clone(), detail: "failed to write token store" }
+}
+
+priv fn write_store_doc_0600(resolved: str, display_path: str, doc: StoreDoc) needs { std.sys.Fs } fails { Error } {
+    let bytes = encode_store_doc(doc)
+    defer std.crypto.Wipe.wipe_in_place(mut bytes)
+    // `Fs.write` stages at 0600 then copies an existing file's mode; tighten loose group/other bits only after verifying we can write, or tighten post-write so a failed write on a read-only directory never mutates a 0400 file's mode.
+    if (try std.sys.Fs.lstat(resolved)) is .Ok(st) && st.kind == .File && (st.mode & 0o077u16) != 0u16 {
+        enforce_mode_0600(resolved, display_path)?
     }
+    if (try std.sys.Fs.write(resolved, bytes)) is .Err(e) {
+        fail Error.Store { path: display_path.clone(), detail: "store is not writable: ${io_kind_detail(e)}" }
+    }
+    enforce_mode_0600(resolved, display_path)?
 }
 
 priv fn doc_find_index(doc: StoreDoc, account: str) -> Option<u64> {
@@ -332,6 +350,7 @@ priv fn file_store_update(
     path: str,
     account: str,
     change: |Option<Token>| -> StoreAction,
+    hub: std.sync.Mutex<RefreshHub>,
 ) -> Option<Token> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let resolved = resolve_store_path(path)?
     ensure_parent_dir_0700(resolved, path)?
@@ -348,14 +367,11 @@ priv fn file_store_update(
         .Save { token } => {
             let stored = Token { id: .None, ..token }
             match idx_opt {
-                .Some(i) => {
-                    doc.accounts[i].token = stored.clone()
-                }
-                .None => {
-                    doc.accounts.push(AccountEntry { name: account.clone(), token: stored.clone() })
-                }
+                .Some(i) => { doc.accounts[i].token = stored.clone() }
+                .None => { doc.accounts.push(AccountEntry { name: account.clone(), token: stored.clone() }) }
             }
             write_store_doc_0600(resolved, path, doc)?
+            hub_clear_dead(hub, account)
             .Some(stored)
         }
         .Remove => {
@@ -363,6 +379,7 @@ priv fn file_store_update(
                 let _ = doc.accounts.try_remove(i)
                 write_store_doc_0600(resolved, path, doc)?
             }
+            hub_clear_dead(hub, account)
             .None
         }
     }
@@ -373,19 +390,15 @@ priv fn file_store_check_writable(path: str) needs { std.sys.Fs, std.tasks.Tasks
     ensure_parent_dir_0700(resolved, path)?
     let lock_fd = acquire_lock("${resolved}.lock", path)?
     defer unlock_and_close(move lock_fd)
-    let doc = read_store_doc(resolved, path)?
-    let exists = (try std.sys.Fs.exists(resolved)).ok() ?? false
-    if exists {
-        write_store_doc_0600(resolved, path, doc)?
-    } else {
-        let probe = "${resolved}.probe.lock"
-        let pfd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe), .ReadWriteCreateNoFollow, 0o600u32) {
-            .Ok(f) => move f
-            .Err(_) => fail Error.Store { path: path.clone(), detail: "store directory is not writable" }
-        }
-        std.sys.Fs.close_quiet(move pfd)
-        std.sys.Fs.remove(probe) ?? ()
+    let _ = read_store_doc(resolved, path)?
+    // Probe directory writability with a 0600 sibling file first so a read-only directory fails without mutating an existing store file's mode.
+    let probe = "${resolved}.probe.lock"
+    let pfd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe), .ReadWriteCreateNew, 0o600u32) {
+        .Ok(f) => move f
+        .Err(e) => fail Error.Store { path: path.clone(), detail: "store is not writable: ${io_kind_detail(e)}" }
     }
+    std.sys.Fs.close_quiet(move pfd)
+    std.sys.Fs.remove(probe) ?? ()
 }
 
 /// File-backed `Store` storing accounts in one 0600 JSON file at `path`.
@@ -406,7 +419,7 @@ pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
     }
 
     fn save(account: str, token: Token) fails { Error } {
-        let _ = file_store_update(path, account, { _cur => .Save { token: token.clone() } })?
+        let _ = file_store_update(path, account, { _cur => .Save { token: token.clone() } }, refresh_hub)?
     }
 
     fn remove(account: str) -> bool fails { Error } {
@@ -414,7 +427,7 @@ pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
         let _ = file_store_update(path, account, { cur =>
             existed = cur is .Some(_)
             if existed { .Remove } else { .Keep }
-        })?
+        }, refresh_hub)?
         existed
     }
 
@@ -434,12 +447,10 @@ pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
     }
 
     fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
-        file_store_update(path, account, change)?
+        file_store_update(path, account, change, refresh_hub)?
     }
 
-    fn check_writable() fails { Error } {
-        file_store_check_writable(path)?
-    }
+    fn check_writable() fails { Error } { file_store_check_writable(path)? }
 
     fn lock_refresh(account: str) -> u64 fails { Error } {
         let resolved = resolve_store_path(path)?
@@ -458,8 +469,7 @@ pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
     fn unlock_refresh(handle: u64) {
         if handle == 0u64 { return }
         let raw_opt: Option<i32> = refresh_locks.with { mut tbl =>
-            let found: Option<u64> = tbl.open.find_index({ e => e.0 == handle })
-            match found {
+            match tbl.open.find_index({ e => e.0 == handle }) {
                 .Some(idx) => {
                     let raw = tbl.open[idx].1
                     let _ = tbl.open.try_remove(idx)
@@ -468,24 +478,19 @@ pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
                 .None => .None
             }
         }
-        if raw_opt is .Some(raw) {
-            unlock_and_close(std.os.from_raw(raw))
-        }
+        if raw_opt is .Some(raw) { unlock_and_close(std.os.from_raw(raw)) }
     }
 
     fn refresh_join(account: str, move sink: std.sync.Sink<Result<Token, Error>>) -> u64 {
         hub_join(refresh_hub, account, move sink)
     }
-
     fn refresh_finish(flight_id: u64, outcome: Result<Token, Error>) {
         hub_finish(refresh_hub, flight_id, outcome)
     }
-
-    fn is_refresh_dead(account: str, rt: Secret) -> bool {
-        hub_is_dead(refresh_hub, account, rt)
+    fn is_refresh_dead(account: str, rt: Secret) -> Option<str> {
+        hub_dead_reason(refresh_hub, account, rt)
     }
-
-    fn mark_refresh_dead(account: str, rt: Secret) {
-        hub_mark_dead(refresh_hub, account, rt)
+    fn mark_refresh_dead(account: str, rt: Secret, reason: str) {
+        hub_mark_dead(refresh_hub, account, rt, reason)
     }
 }

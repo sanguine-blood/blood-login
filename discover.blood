@@ -2,7 +2,7 @@
 namespace login
 
 /// Endpoints and metadata discovered from an authorization server issuer URL.
-@derive(std.Eq, std.Show)
+@derive(std.Eq)
 pub struct Discovery {
     pub issuer: str
     pub authorize_url: str = ""
@@ -11,6 +11,30 @@ pub struct Discovery {
     pub revoke_url: str = ""
     pub scopes_supported: Vec<str> = []
     pub token_endpoint_auth_methods: Vec<str> = []
+    pub iss_parameter_supported: bool = false
+}
+
+impl std.Show for Discovery {
+    fn show(d: Discovery, mut s: str) {
+        s.push("Discovery { issuer: ")
+        s.push(sanitize_text(d.issuer))
+        s.push(", authorize_url: ")
+        s.push(sanitize_text(d.authorize_url))
+        s.push(", token_url: ")
+        s.push(sanitize_text(d.token_url))
+        s.push(", device_url: ")
+        s.push(sanitize_text(d.device_url))
+        s.push(", revoke_url: ")
+        s.push(sanitize_text(d.revoke_url))
+        s.push(", scopes_supported: [")
+        for i in 0u64..d.scopes_supported.len() {
+            if i > 0u64 { s.push(", ") }
+            s.push(sanitize_text(d.scopes_supported[i]))
+        }
+        s.push("], iss_parameter_supported: ")
+        s.push(if d.iss_parameter_supported { "true" } else { "false" })
+        s.push(" }")
+    }
 }
 
 /// Builds a `Provider` from discovered metadata and `client_id`.
@@ -22,6 +46,7 @@ pub fn Discovery.provider(d: Discovery, client_id: str) -> Provider {
         revoke_url: d.revoke_url.clone(),
         issuer: d.issuer.clone(),
         client_id: client_id.clone(),
+        require_iss: d.iss_parameter_supported,
     }
 }
 
@@ -64,7 +89,7 @@ priv fn fetch_discovery_doc(url: str) -> (u16, str) needs { http.Client } fails 
     }
     let resp = match try http.Client.execute(req) {
         .Ok(r) => move r
-        .Err(e) => fail map_client_error(e, "discovery")
+        .Err(e) => fail map_client_error(e, "discovery", [])
     }
     if resp.status >= 300u16 && resp.status < 400u16 {
         fail Error.Http { detail: "discovery redirect refused (HTTP ${resp.status})" }
@@ -76,8 +101,11 @@ priv fn json_str_list(keys: [str], values: [std.json.Value], wanted: str) -> Vec
     let out: Vec<str> = []
     if json_obj_get(keys, values, wanted) is .Some(.List { items }) {
         for item in items.view_of() {
-            if item is .Str { value } && !value.is_empty() {
-                out.push(value.clone())
+            if item is .Str { value } {
+                let clean = sanitize_text(value)
+                if !clean.is_empty() {
+                    out.push(clean)
+                }
             }
         }
     }
@@ -92,33 +120,39 @@ priv fn parse_discovery_doc(expected_issuer: str, body: str) -> Discovery fails 
     let .Object { keys, values } = move root else {
         fail Error.Protocol { detail: "discovery document is not a JSON object" }
     }
-    let doc_issuer = match json_obj_str(keys.view_of(), values.view_of(), "issuer") {
+    let ks = keys.view_of()
+    let vs = values.view_of()
+    let doc_issuer = match json_obj_str(ks, vs, "issuer") {
         .Some(v) if !v.is_empty() => v
         _ => fail Error.Protocol { detail: "discovery document missing issuer" }
     }
     if doc_issuer != expected_issuer {
         fail Error.Protocol { detail: "discovery issuer mismatch: expected '${sanitize_text(expected_issuer)}', got '${sanitize_text(doc_issuer)}'" }
     }
-    let token_url = match json_obj_str(keys.view_of(), values.view_of(), "token_endpoint") {
+    let token_url = match json_obj_str(ks, vs, "token_endpoint") {
         .Some(v) if !v.is_empty() => v
         _ => fail Error.Protocol { detail: "discovery document missing token_endpoint" }
     }
     let _ = validate_url(token_url, "token_endpoint")?
 
-    let authorize_url = json_obj_str(keys.view_of(), values.view_of(), "authorization_endpoint") ?? ""
+    let authorize_url = json_obj_str(ks, vs, "authorization_endpoint") ?? ""
     if !authorize_url.is_empty() {
         let _ = validate_url(authorize_url, "authorization_endpoint")?
     }
-    let device_url = json_obj_str(keys.view_of(), values.view_of(), "device_authorization_endpoint") ?? ""
+    let device_url = json_obj_str(ks, vs, "device_authorization_endpoint") ?? ""
     if !device_url.is_empty() {
         let _ = validate_url(device_url, "device_authorization_endpoint")?
     }
-    let revoke_url = json_obj_str(keys.view_of(), values.view_of(), "revocation_endpoint") ?? ""
+    let revoke_url = json_obj_str(ks, vs, "revocation_endpoint") ?? ""
     if !revoke_url.is_empty() {
         let _ = validate_url(revoke_url, "revocation_endpoint")?
     }
     if authorize_url.is_empty() && device_url.is_empty() {
         fail Error.Protocol { detail: "discovery document missing authorization_endpoint" }
+    }
+    let iss_supported = match json_obj_get(ks, vs, "authorization_response_iss_parameter_supported") {
+        .Some(.Bool { value }) => value
+        _ => false
     }
     Discovery {
         issuer: doc_issuer,
@@ -126,8 +160,9 @@ priv fn parse_discovery_doc(expected_issuer: str, body: str) -> Discovery fails 
         token_url,
         device_url,
         revoke_url,
-        scopes_supported: json_str_list(keys.view_of(), values.view_of(), "scopes_supported"),
-        token_endpoint_auth_methods: json_str_list(keys.view_of(), values.view_of(), "token_endpoint_auth_methods_supported"),
+        scopes_supported: json_str_list(ks, vs, "scopes_supported"),
+        token_endpoint_auth_methods: json_str_list(ks, vs, "token_endpoint_auth_methods_supported"),
+        iss_parameter_supported: iss_supported,
     }
 }
 

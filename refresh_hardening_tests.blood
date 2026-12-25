@@ -1,0 +1,410 @@
+/// Refresh concurrency, coalescing, CAS, store durability, Attempt.redeem, Authorized, and cancellation tests.
+namespace login
+
+test "cancelled leader waiting on lock_refresh does not poison uncancelled follower" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-poison-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store_path = tmp.join("auth.json")?
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let lock_file = "${store_path}.refresh-${account_lock_suffix("acct")}.lock"
+
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"recovered-by-follower\",\"refresh_token\":\"rt-2\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(store_path) } {
+                Store.save("acct", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                // Hold the cross-process refresh lock so leader blocks in lock_refresh BEFORE shielded HTTP.
+                let hold_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_file), .ReadWriteCreateNoFollow, 0o600u32)?
+                defer unlock_and_close(move hold_fd)
+                std.sys.Fs.lock(hold_fd, .Exclusive)?
+
+                let leader_cancelled = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move leader_cancelled)
+                let follower_res: Result<Token, Error> = scope {
+                    // Leader enters first and blocks on lock_refresh; short timeout cancels ONLY the leader.
+                    let leader = fork {
+                        let _ = try {
+                            with_timeout(std.time.millis(80)) {
+                                try token(prov, "acct")
+                            }
+                        } catch {
+                            std.tasks.Timeout {} => Result<Token, Error>.Err(.Cancelled)
+                        }
+                        leader_cancelled.notify_all()
+                    }
+                    // Give leader a chance to join, then start uncancelled follower.
+                    let follower = fork {
+                        try token(prov, "acct")
+                    }
+                    let _ = leader_cancelled.wait_cancel(.Some(5_000_000_000u64))
+                    std.sys.Fs.lock(hold_fd, .Unlock) ?? ()
+                    std.tasks.Task.join_ok(move leader)
+                    std.tasks.Task.join_ok(move follower)
+                }
+                assert follower_res is .Ok(t) && t.access.reveal() == "recovered-by-follower"
+                assert srv.request_count() == 1u64
+            }
+        }?
+    }
+}
+
+test "renew coalescing onto a Proactive leader never returns the exact refused token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-renewcoal-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store_path = tmp.join("auth.json")?
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+        let lock_file = "${store_path}.refresh-${account_lock_suffix("acct")}.lock"
+
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"tok-v3\",\"refresh_token\":\"rt-3\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(store_path) } {
+                Store.save("acct", Token { access: Secret.new("tok-v1"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                let hold_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_file), .ReadWriteCreateNoFollow, 0o600u32)?
+                defer unlock_and_close(move hold_fd)
+                std.sys.Fs.lock(hold_fd, .Exclusive)?
+
+                scope {
+                    // Task 1 starts Proactive token() and blocks on lock_refresh.
+                    let t1 = fork { try token(prov, "acct") }
+                    // Meanwhile, store gets unexpired tok-v2 (from another process or sign-in).
+                    let saved_ok = (try Store.save("acct", Token { access: Secret.new("tok-v2"), refresh: .Some(Secret.new("rt-2")), expires: .Some(future) })) is .Ok(_)
+                    // Task 2 calls renew(..., refused="tok-v2") while Task 1 is still leader.
+                    let t2 = fork { try renew(prov, "acct", Secret.new("tok-v2")) }
+                    std.sys.Fs.lock(hold_fd, .Unlock) ?? ()
+                    let r1 = std.tasks.Task.join_ok(move t1)
+                    let r2 = std.tasks.Task.join_ok(move t2)
+                    assert saved_ok
+                    assert r1 is .Ok(_)
+                    // Task 2 MUST NOT get back the refused "tok-v2"!
+                    assert r2 is .Ok(tok2) && tok2.access.reveal() == "tok-v3"
+                }
+            }
+        }?
+    }
+}
+
+test "refresh preserves scopes and id_token, uses full Token CAS, honors sign-in on failing refresh, and clears dead_refresh on save" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-refedge-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store_path = tmp.join("auth.json")?
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+
+        with_scripted_server([
+            // 1. Refresh omits scope and returns id_token.
+            json_reply(200u16, "{\"access_token\":\"acc-2\",\"refresh_token\":\"rt-2\",\"id_token\":\"id-from-refresh\",\"expires_in\":3600}"),
+            // 2. Refresh held while sign-in replaces with SAME access_token but new refresh_token + future expiry.
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"stale-acc\",\"refresh_token\":\"stale-rt\",\"expires_in\":3600}" },
+            // 3. Failing refresh (invalid_grant) while user signs in with a new token -> new sign-in wins!
+            .Held { status: 400u16, headers: [("Content-Type", "application/json")], body: "{\"error\":\"invalid_grant\"}" },
+            // 4. Dead refresh token cleared after remove + re-save with same rt.
+            json_reply(400u16, "{\"error\":\"invalid_grant\"}"),
+            json_reply(200u16, "{\"access_token\":\"revived\",\"refresh_token\":\"rt-revived\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(store_path) } {
+                // 1. Scopes preserved and id_token returned (not written to disk).
+                Store.save("sc", Token { access: Secret.new("acc-1"), refresh: .Some(Secret.new("rt-1")), scopes: ["openid", "profile"], expires: .Some(expired) })?
+                let t1 = token(prov, "sc")?
+                assert t1.scopes == ["openid", "profile"]
+                assert t1.id == .Some(Secret.new("id-from-refresh"))
+                assert Store.load("sc")? is .Some(st1) && st1.scopes == ["openid", "profile"] && st1.id is .None
+
+                // 2. Full Token CAS: same access_token with new refresh_token + future expiry is NOT overwritten.
+                Store.save("cas", Token { access: Secret.new("same-acc"), refresh: .Some(Secret.new("rt-old")), expires: .Some(expired) })?
+                scope {
+                    let f = fork { try token(prov, "cas") }
+                    let arrived = srv.wait_requests(2u64)
+                    let saved = (try Store.save("cas", Token { access: Secret.new("same-acc"), refresh: .Some(Secret.new("rt-new-signin")), expires: .Some(future) })) is .Ok(_)
+                    srv.release()
+                    let res = std.tasks.Task.join_ok(move f)
+                    assert arrived && saved
+                    assert res is .Ok(tok) && tok.refresh == .Some(Secret.new("rt-new-signin"))
+                }
+                assert Store.load("cas")? is .Some(st2) && st2.refresh == .Some(Secret.new("rt-new-signin"))
+
+                // 3. Sign-in during FAILING refresh returns the new sign-in instead of LoginNeeded.
+                Store.save("fail-race", Token { access: Secret.new("old-fr"), refresh: .Some(Secret.new("rt-fr-old")), expires: .Some(expired) })?
+                scope {
+                    let f = fork { try token(prov, "fail-race") }
+                    let arrived = srv.wait_requests(3u64)
+                    let saved = (try Store.save("fail-race", Token { access: Secret.new("new-signin-fr"), refresh: .Some(Secret.new("rt-fr-new")), expires: .Some(future) })) is .Ok(_)
+                    srv.release()
+                    let res = std.tasks.Task.join_ok(move f)
+                    assert arrived && saved
+                    assert res is .Ok(tok) && tok.access.reveal() == "new-signin-fr"
+                }
+
+                // 4. Dead refresh cleared on Store.remove + Store.save.
+                Store.save("dead-clr", Token { access: Secret.new("a1"), refresh: .Some(Secret.new("rt-same")), expires: .Some(expired) })?
+                assert (try token(prov, "dead-clr")) is .Err(.LoginNeeded { account: "dead-clr", .. })
+                assert Store.remove("dead-clr")?
+                Store.save("dead-clr", Token { access: Secret.new("a2"), refresh: .Some(Secret.new("rt-same")), expires: .Some(expired) })?
+                let revived = token(prov, "dead-clr")?
+                assert revived.access.reveal() == "revived"
+            }
+        }?
+    }
+}
+
+test "Store.check_writable fires with existing refresh lock without mutating 0400 mode, and crash before write keeps prior record" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-wr-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("rodir")?
+        std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+        let sp = std.path.join(dir, "auth.json")
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"first-ok\",\"refresh_token\":\"rt-2\",\"expires_in\":1}"),
+            json_reply(200u16, "{\"access_token\":\"should-not-happen\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(sp) } {
+                Store.save("ro2", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                // First refresh creates `.lock` and `.refresh-<hash>.lock` in `dir`.
+                let _ = token(prov, "ro2")?
+                assert srv.request_count() == 1u64
+                // Mark auth.json 0400 and dir 0500 so lock_refresh succeeds and check_writable is what blocks the 2nd refresh!
+                chmod_path(sp, "400")
+                chmod_path(dir, "500")
+                defer chmod_path(sp, "600")
+                defer chmod_path(dir, "700")
+                let res = try token(prov, "ro2")
+                assert res is .Err(.Store { path, .. }) && path == sp
+                assert srv.request_count() == 1u64
+                // 0400 file mode must NOT have been mutated on failed writability check.
+                assert (std.sys.Fs.lstat(sp)?.mode & 0o777u16) == 0o400u16
+            }
+        }?
+    }
+}
+
+priv layer FailingUpdateStore(): Store needs { Store } {
+    fn load(account: str) -> Option<Token> fails { Error } { Store.load(account)? }
+    fn save(account: str, token: Token) fails { Error } { Store.save(account, token)? }
+    fn remove(account: str) -> bool fails { Error } { Store.remove(account)? }
+    fn list() -> Vec<AccountInfo> fails { Error } { Store.list()? }
+    fn update(_account: str, _change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        fail Error.Store { path: "<injected>", detail: "simulated crash before atomic commit" }
+    }
+    fn check_writable() fails { Error } { () }
+    fn lock_refresh(account: str) -> u64 fails { Error } { Store.lock_refresh(account)? }
+    fn unlock_refresh(handle: u64) { Store.unlock_refresh(handle) }
+    fn refresh_join(account: str, move sink: std.sync.Sink<Result<Token, Error>>) -> u64 { Store.refresh_join(account, move sink) }
+    fn refresh_finish(flight_id: u64, outcome: Result<Token, Error>) { Store.refresh_finish(flight_id, outcome) }
+    fn is_refresh_dead(account: str, rt: Secret) -> Option<str> { Store.is_refresh_dead(account, rt) }
+    fn mark_refresh_dead(account: str, rt: Secret, reason: str) { Store.mark_refresh_dead(account, rt, reason) }
+}
+
+test "MemoryStore and CoordinatedStore provide single-flight coalescing, and write failure after response keeps old record whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"mem-new\",\"refresh_token\":\"rt-m2\",\"expires_in\":3600}" },
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("m", Token { access: Secret.new("mem-old"), refresh: .Some(Secret.new("rt-m1")), expires: .Some(expired) })?
+                scope {
+                    let t1 = fork { try token(prov, "m") }
+                    let t2 = fork { try token(prov, "m") }
+                    let arrived = srv.wait_requests(1u64)
+                    srv.release()
+                    let r1 = std.tasks.Task.join_ok(move t1)
+                    let r2 = std.tasks.Task.join_ok(move t2)
+                    assert arrived
+                    assert r1 is .Ok(a) && a.access.reveal() == "mem-new"
+                    assert r2 is .Ok(b) && b.access.reveal() == "mem-new"
+                }
+                assert srv.request_count() == 1u64
+            }
+        }?
+
+        // Crash / failure between token response and store commit leaves prior on-disk record intact.
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-midcrash-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"never-written\",\"refresh_token\":\"rt-2\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(sp) } {
+                Store.save("k", Token { access: Secret.new("still-whole"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                let fail_res = provide { FailingUpdateStore() } { try token(prov, "k") }
+                assert fail_res is .Err(.Store { .. })
+                assert Store.load("k")? is .Some(kept) && kept.access.reveal() == "still-whole" && kept.refresh == .Some(Secret.new("rt-1"))
+            }
+        }?
+    }
+}
+
+test "Attempt.redeem exposes redirect_uri/port, wakes concurrent wait promptly, works sequentially, and rejects https/fragments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"seq-acc\",\"token_type\":\"Bearer\"}"),
+            json_reply(200u16, "{\"access_token\":\"fast-wake-acc\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider { authorize_url: srv.url("/auth"), token_url: srv.url("/token"), client_id: "c1", redirect: Redirect { host: .Ip, ports: [], path: "/cb" } }
+            // Sequential redeem without wait.
+            let a1 = Attempt.start(prov, BrowserOptions { timeout_ms: 30_000u64 })?
+            defer Attempt.close(move a1)
+            assert a1.port() > 0u16
+            assert a1.redirect_uri() == "http://127.0.0.1:${a1.port()}/cb"
+            let st1 = parse_query_val(a1.url(), "state") ?? ""
+            assert (try a1.redeem("https://127.0.0.1:${a1.port()}/cb?code=c&state=${st1}")) is .Err(.Protocol { .. })
+            assert (try a1.redeem("${a1.redirect_uri()}?code=c&state=${st1}#frag")) is .Err(.Protocol { .. })
+            let tok1 = a1.redeem("${a1.redirect_uri()}?code=c1&state=${st1}")?
+            assert tok1.access.reveal() == "seq-acc"
+
+            // Concurrent wait with 30s timeout MUST wake immediately (< 2s) when redeem is called.
+            let a2 = Attempt.start(prov, BrowserOptions { timeout_ms: 30_000u64 })?
+            defer Attempt.close(move a2)
+            let st2 = parse_query_val(a2.url(), "state") ?? ""
+            let r2 = a2.redirect_uri()
+            let t0 = std.sync.wait_clock_ns()
+            scope {
+                let waiter = fork { try a2.wait() }
+                let tr = try a2.redeem("${r2}?code=c2&state=${st2}")
+                let tw = std.tasks.Task.join_ok(move waiter)
+                assert tr is .Ok(t) && t.access.reveal() == "fast-wake-acc"
+                assert tw is .Ok(t) && t.access.reveal() == "fast-wake-acc"
+            }
+            assert std.sync.wait_clock_ns() - t0 < 2_000_000_000u64
+        }?
+    }
+}
+
+test "Authorized rejects scheme/host mismatch, ignores 401 on caller Authorization, respects obs-text headers, and redacts errors" {
+    // Scheme and host mismatch checks (not just port).
+    let orig = Origin.parse("https://api.example.test:8443")?
+    assert origin_matches_url([orig.clone()], "https://api.example.test:8443/v1")
+    assert !origin_matches_url([orig.clone()], "http://api.example.test:8443/v1")
+    assert !origin_matches_url([orig.clone()], "https://other.example.test:8443/v1")
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+        with_scripted_server([json_reply(200u16, "{\"access_token\":\"should-not-refresh\"}")]) { tok_srv =>
+            with_scripted_server([
+                .Response { status: 401u16, headers: [], body: "caller-401" },
+                json_reply(200u16, "{\"ok\":true}"),
+            ]) { api_srv =>
+                let prov = Provider { token_url: tok_srv.url("/token"), client_id: "c1" }
+                let allowed = Origin.parse(api_srv.url(""))?
+                provide { MemoryStore() } {
+                    Store.save("a", Token { access: Secret.new("my-tok-secret"), refresh: .Some(Secret.new("my-rt-secret")), expires: .Some(future) })?
+                    provide { Authorized(AuthorizedConfig { provider: prov, account: "a", origins: [allowed.clone()] }) } {
+                        // 401 on caller-supplied Authorization must NOT refresh or retry!
+                        let req1 = http.ClientRequest.get(api_srv.url("/x")).with_header("Authorization", "Bearer caller-own")?
+                        let r1_res = try http.Client.execute(req1)
+                        assert r1_res is .Ok(r1) && r1.status == 401u16
+                        assert tok_srv.request_count() == 0u64
+
+                        // Non-UTF-8 obs-text Authorization header must NOT be overwritten: Authorized leaves it untouched, so http.Client.Reactor rejects the raw 0xff byte instead of sending our Bearer token.
+                        let req2 = http.ClientRequest.get(api_srv.url("/y"))
+                        req2.headers.append_bytes("Authorization", b"Custom \xffraw")?
+                        assert !should_authorize(req2, [allowed])
+                        let r2_res = try http.Client.execute(req2)
+                        assert r2_res is .Err(.Request { kind: .InvalidHeader { .. }, .. })
+                    }
+                    assert api_srv.request_count() == 1u64
+                }
+            }?
+        }?
+
+        // Refresh errors bubbling through Authorized must never leak client_secret or refresh_token.
+        with_scripted_server([
+            json_reply(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"bad rt-authz-sec and cs-authz-sec\"}"),
+        ]) { tok_srv =>
+            with_scripted_server([json_reply(200u16, "{}")]) { api_srv =>
+                let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+                let prov = Provider {
+                    token_url: tok_srv.url("/token"),
+                    client_id: "c1",
+                    client_secret: .Some(Secret.new("cs-authz-sec")),
+                }
+                let allowed = Origin.parse(api_srv.url(""))?
+                provide { MemoryStore() } {
+                    Store.save("a", Token { access: Secret.new("acc-authz-sec"), refresh: .Some(Secret.new("rt-authz-sec")), expires: .Some(expired) })?
+                    provide { Authorized(AuthorizedConfig { provider: prov, account: "a", origins: [allowed] }) } {
+                        let res = try http.Client.get(api_srv.url("/z"))
+                        assert res is .Err(.Request { kind: .Transport { detail }, .. })
+                            && !detail.contains("rt-authz-sec")
+                            && !detail.contains("cs-authz-sec")
+                            && !detail.contains("acc-authz-sec")
+                            && detail.contains("<secret>")
+                    }
+                }
+            }?
+        }?
+    }
+}
+
+priv fn record_secret_res(box: std.sync.Mutex<Option<Result<Secret, Error>>>, move r: Result<Secret, Error>) {
+    box.with { mut o => o = .Some(move r) }
+}
+
+priv fn record_token_res(box: std.sync.Mutex<Option<Result<Token, Error>>>, move r: Result<Token, Error>) {
+    box.with { mut o => o = .Some(move r) }
+}
+
+test "cancellation checks verify the inner call itself returns Error.Cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        // 1. callback_wait returns Error.Cancelled itself.
+        let l = callback_bind(Redirect { host: .Ip, ports: [], path: "/cb" })?
+        let wake = std.sync.Channel.unbounded<Result<Secret, Error>>()
+        defer std.sync.Channel.release(move wake)
+        defer callback_close(move l)
+        let inner1 = std.sync.Mutex.new<Option<Result<Secret, Error>>>(.None)
+        defer { let _ = std.sync.Mutex.into_inner(move inner1) }
+        let timed_out1 = try {
+            with_timeout(std.time.millis(60)) {
+                let r = try callback_wait(l, "st", "", "App", 30_000u64, wake)
+                record_secret_res(inner1, move r)
+                false
+            }
+        } catch {
+            std.tasks.Timeout {} => true
+        }
+        assert timed_out1
+        assert inner1.with { mut o => o is .Some(.Err(.Cancelled)) }
+
+        // 2. Follower in get_or_refresh returns Error.Cancelled itself.
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"ok\",\"refresh_token\":\"rt-2\",\"expires_in\":3600}" },
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("c", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                let inner2 = std.sync.Mutex.new<Option<Result<Token, Error>>>(.None)
+                defer { let _ = std.sync.Mutex.into_inner(move inner2) }
+                scope {
+                    let leader = fork { try token(prov, "c") }
+                    let arrived = srv.wait_requests(1u64)
+                    let timed_out2 = try {
+                        with_timeout(std.time.millis(60)) {
+                            let r = try token(prov, "c")
+                            record_token_res(inner2, move r)
+                            false
+                        }
+                    } catch {
+                        std.tasks.Timeout {} => true
+                    }
+                    srv.release()
+                    let _ = std.tasks.Task.join_ok(move leader)
+                    assert arrived && timed_out2
+                }
+                assert inner2.with { mut o => o is .Some(.Err(.Cancelled)) }
+            }
+        }?
+    }
+}

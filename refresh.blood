@@ -7,10 +7,16 @@ priv struct ActiveFlight {
     priv waiters: Vec<std.sync.Sink<Result<Token, Error>>>
 }
 
+priv struct DeadRefresh {
+    priv account: str
+    priv rt: Secret
+    priv reason: str
+}
+
 priv struct RefreshHub {
     priv next_id: u64 = 1u64
     priv active: Vec<ActiveFlight> = []
-    priv dead: Vec<(str, Secret)> = []
+    priv dead: Vec<DeadRefresh> = []
 }
 
 priv fn close_refresh_hub(move hub: std.sync.Mutex<RefreshHub>) {
@@ -47,7 +53,6 @@ priv fn hub_join(
                     waiters: Vec.new_linear<std.sync.Sink<Result<Token, Error>>>(),
                 })
                 is_leader = true
-                // Leader does not wait on its own sink.
                 std.sync.Sink.release(move sink)
             }
         }
@@ -74,26 +79,35 @@ priv fn hub_finish(hub: std.sync.Mutex<RefreshHub>, flight_id: u64, outcome: Res
     }
 }
 
-priv fn hub_is_dead(hub: std.sync.Mutex<RefreshHub>, account: str, rt: Secret) -> bool {
+priv fn hub_dead_reason(hub: std.sync.Mutex<RefreshHub>, account: str, rt: Secret) -> Option<str> {
     hub.with { mut h =>
         for item in h.dead {
-            if item.0 == account && item.1 == rt {
-                return true
+            if item.account == account && item.rt == rt {
+                return .Some(item.reason.clone())
             }
         }
-        false
+        .None
     }
 }
 
-priv fn hub_mark_dead(hub: std.sync.Mutex<RefreshHub>, account: str, rt: Secret) {
+priv fn hub_mark_dead(hub: std.sync.Mutex<RefreshHub>, account: str, rt: Secret, reason: str) {
     hub.with { mut h =>
         for i in 0u64..h.dead.len() {
-            if h.dead[i].0 == account {
-                h.dead[i].1 = rt.clone()
+            if h.dead[i].account == account {
+                h.dead[i].rt = rt.clone()
+                h.dead[i].reason = reason.clone()
                 return
             }
         }
-        h.dead.push((account.clone(), rt.clone()))
+        h.dead.push(DeadRefresh { account: account.clone(), rt: rt.clone(), reason: reason.clone() })
+    }
+}
+
+priv fn hub_clear_dead(hub: std.sync.Mutex<RefreshHub>, account: str) {
+    hub.with { mut h =>
+        if h.dead.find_index({ d => d.account == account }) is .Some(i) {
+            let _ = h.dead.try_remove(i)
+        }
     }
 }
 
@@ -122,45 +136,77 @@ priv fn is_login_needed_code(provider: Provider, code: str) -> bool {
     false
 }
 
-/// Runs the token refresh HTTP request and atomic CAS store update.
+priv fn login_needed_reason(code: str, description: str) -> str {
+    if description.is_empty() { code.clone() } else { "${code}: ${description}" }
+}
+
+/// Runs the token refresh HTTP request and atomic full-Token CAS store update.
 /// Invoked inside a deferred shielded `scope` so cancellation of the caller's scope does not drop a rotated refresh token.
 priv fn execute_and_save_refresh(
     provider: Provider,
     account: str,
-    replaced_access: Secret,
+    replaced_tok: Token,
     rt: Secret,
     timeout_ms: u64,
 ) -> Token needs { Store, http.Client, std.sys.Clock } fails { Error } {
-    let refreshed = match try refresh_token_request(provider, rt, timeout_ms) {
+    let refreshed_res = try refresh_token_request(provider, rt, timeout_ms)
+    let refreshed = match move refreshed_res {
         .Ok(tok) => move tok
-        .Err(.OAuth { code, description, status }) => {
-            if is_login_needed_code(provider, code) {
-                Store.mark_refresh_dead(account, rt)
-                fail Error.LoginNeeded { account: account.clone(), reason: code }
+        .Err(raw_err) => {
+            let err = match move raw_err {
+                .OAuth { code, description, status } => {
+                    if is_login_needed_code(provider, code) {
+                        let reason = login_needed_reason(code, description)
+                        Store.mark_refresh_dead(account, rt, reason)
+                        Error.LoginNeeded { account: account.clone(), reason }
+                    } else {
+                        Error.OAuth { code, description, status }
+                    }
+                }
+                other => move other
             }
-            fail Error.OAuth { code, description, status }
+            // Signing in or out during a failing refresh still counts for more than the refresh.
+            if (try Store.load(account)) is .Ok(latest_opt) {
+                match latest_opt {
+                    .None => fail Error.LoginNeeded { account: account.clone(), reason: "signed out during refresh" }
+                    .Some(latest) if latest != replaced_tok => return latest
+                    .Some(_) => ()
+                }
+            }
+            fail err
         }
-        .Err(err) => fail err
     }
-    // Preserve the previous refresh token when the server did not issue a rotated one.
+    // Preserve the previous refresh token and granted scopes when the server omits them.
+    let returned_id = refreshed.id.clone()
     let next = Token {
         refresh: match refreshed.refresh {
             .Some(new_rt) => .Some(new_rt)
             .None => .Some(rt.clone())
         },
+        scopes: if refreshed.scopes.is_empty() { replaced_tok.scopes.clone() } else { refreshed.scopes.clone() },
         id: .None,
         ..refreshed
     }
-    // Signing in or out during the refresh counts for more than the refresh.
+    // Full Token CAS: signing in or out during the refresh counts for more than the refresh.
+    let wrote_ours = false
     let saved = Store.update(account, { stored_opt =>
         match stored_opt {
             .None => .Keep
-            .Some(s) if s.access != replaced_access => .Keep
-            .Some(_) => .Save { token: next.clone() }
+            .Some(s) if s != replaced_tok => .Keep
+            .Some(_) => {
+                wrote_ours = true
+                .Save { token: next.clone() }
+            }
         }
     })?
     match saved {
-        .Some(final_tok) => final_tok
+        .Some(final_tok) => {
+            if wrote_ours {
+                Token { id: returned_id, ..final_tok }
+            } else {
+                final_tok
+            }
+        }
         .None => fail Error.LoginNeeded { account: account.clone(), reason: "signed out during refresh" }
     }
 }
@@ -189,8 +235,8 @@ priv fn lead_refresh(
     let .Some(rt) = cur.refresh else {
         fail Error.LoginNeeded { account: account.clone(), reason: "token needs refresh but has no refresh token" }
     }
-    if Store.is_refresh_dead(account, rt) {
-        fail Error.LoginNeeded { account: account.clone(), reason: "refresh token was already rejected" }
+    if Store.is_refresh_dead(account, rt) is .Some(reason) {
+        fail Error.LoginNeeded { account: account.clone(), reason }
     }
     // Verify store writability BEFORE sending the refresh token so a rotated token is never lost.
     Store.check_writable()?
@@ -198,13 +244,12 @@ priv fn lead_refresh(
         fail Error.Cancelled
     }
 
-    // Shield the HTTP refresh and store write from caller cancellation: a native `defer` opens a scope
-    // that ignores outer cancellation so a rotated refresh token is always saved on disk.
+    // Shield the HTTP refresh and store write from caller cancellation: a native `defer` opens a scope that ignores outer cancellation so a rotated refresh token is always saved on disk.
     let shielded_res: Result<Token, Error> = .Err(.Cancelled)
     {
         defer {
             scope {
-                shielded_res = try execute_and_save_refresh(provider, account, cur.access, rt, timeout_ms)
+                shielded_res = try execute_and_save_refresh(provider, account, cur, rt, timeout_ms)
             }
         }
     }
@@ -218,42 +263,53 @@ priv fn get_or_refresh(
     timeout_ms: u64,
 ) -> Token needs { Store, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
     validate_provider_urls(provider)?
-    // Fast path: a token that will do returns immediately without acquiring any lock or waiting.
-    let cur = load_account_or_fail(account)?
-    if token_will_do(cur, goal, std.sys.Clock.wall()) {
-        return cur
-    }
-    if std.tasks.scope_cancelled() {
-        fail Error.Cancelled
-    }
-
-    let wait_ch = std.sync.Channel.new<Result<Token, Error>>(1u64)
-    defer std.sync.Channel.release(move wait_ch)
-    let flight_id = Store.refresh_join(account, move wait_ch.sink())
-    if flight_id == 0u64 {
-        // Follower: wait on the leader's result; scope cancellation ends wait_ch.recv() at once.
-        let received = match try wait_ch.recv() {
-            .Ok(res) => move res
-            .Err(_) => {
-                if std.tasks.scope_cancelled() {
-                    fail Error.Cancelled
-                }
-                fail Error.Protocol { detail: "refresh ended without a result" }
-            }
+    loop {
+        // Fast path: a token that will do returns immediately without acquiring any lock or waiting.
+        let cur = load_account_or_fail(account)?
+        if token_will_do(cur, goal, std.sys.Clock.wall()) {
+            return cur
         }
         if std.tasks.scope_cancelled() {
             fail Error.Cancelled
         }
-        return received?
-    }
 
-    // Leader: always notify all waiting followers before returning.
-    let outcome = try lead_refresh(provider, account, goal, timeout_ms)
-    Store.refresh_finish(flight_id, outcome.clone())
-    if std.tasks.scope_cancelled() {
-        fail Error.Cancelled
+        let wait_ch = std.sync.Channel.new<Result<Token, Error>>(1u64)
+        defer std.sync.Channel.release(move wait_ch)
+        let flight_id = Store.refresh_join(account, move wait_ch.sink())
+        if flight_id == 0u64 {
+            // Follower: wait on the leader's result; scope cancellation ends wait_ch.recv() at once.
+            let received = match try wait_ch.recv() {
+                .Ok(res) => move res
+                .Err(_) => {
+                    if std.tasks.scope_cancelled() { fail Error.Cancelled }
+                    fail Error.Protocol { detail: "refresh ended without a result" }
+                }
+            }
+            if std.tasks.scope_cancelled() { fail Error.Cancelled }
+            match move received {
+                .Ok(tok) => {
+                    // Ensure a `renew` follower coalescing onto an older or `.Proactive` flight never receives the exact refused token.
+                    if token_will_do(tok, goal, std.sys.Clock.wall()) {
+                        return tok.clone()
+                    }
+                    continue
+                }
+                .Err(.Cancelled) => {
+                    // Leader was cancelled before sending the request; re-check store and elect a new leader.
+                    continue
+                }
+                .Err(err) => fail err
+            }
+        }
+
+        // Leader: always notify all waiting followers before returning.
+        let outcome = try lead_refresh(provider, account, goal, timeout_ms)
+        Store.refresh_finish(flight_id, outcome.clone())
+        if std.tasks.scope_cancelled() {
+            fail Error.Cancelled
+        }
+        return outcome?
     }
-    outcome?
 }
 
 /// Returns the stored token for `account`, refreshing it first when it is within 60 seconds of expiry.

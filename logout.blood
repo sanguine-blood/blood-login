@@ -18,11 +18,14 @@ pub fn logout(
         }
         let secret_str = target_secret.reveal()
         defer std.text.zeroize(mut secret_str)
+        let secrets = collect_provider_secrets(provider, [secret_str.clone()])
+        defer wipe_str_vec(mut secrets)
         let pairs: Vec<(str, str)> = [
             ("token", secret_str.clone()),
             ("token_type_hint", hint),
         ]
-        match try post_form(provider.revoke_url, provider, pairs.view_of(), timeout_ms, "revocation endpoint") {
+        defer wipe_pairs(mut pairs)
+        match try post_form(provider.revoke_url, provider, pairs.view_of(), timeout_ms, "revocation endpoint", secrets.view_of()) {
             .Ok((status, _body)) => {
                 if status >= 200u16 && status < 300u16 {
                     .None

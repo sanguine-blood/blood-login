@@ -98,16 +98,20 @@ priv fn env_non_empty(name: str) -> bool needs { std.sys.Env } {
     }
 }
 
-priv fn is_headless_session() -> bool needs { std.sys.Env } {
+priv fn is_headless_session_for(os: std.os.Os) -> bool needs { std.sys.Env } {
     if env_non_empty("SSH_CONNECTION") || env_non_empty("SSH_CLIENT") || env_non_empty("SSH_TTY") {
         return true
     }
-    if std.os.target() == .Linux {
+    if os == .Linux {
         if !env_non_empty("DISPLAY") && !env_non_empty("WAYLAND_DISPLAY") {
             return true
         }
     }
     false
+}
+
+priv fn is_headless_session() -> bool needs { std.sys.Env } {
+    is_headless_session_for(std.os.target())
 }
 
 /// A `Browser` layer that launches the system browser (`open` on macOS, `xdg-open` on Linux), returning `false` over SSH or on Linux without a display.
@@ -179,6 +183,16 @@ pub fn Attempt.url(a: Attempt) -> str {
     a.auth_url.clone()
 }
 
+/// Returns the bound loopback redirect URI for this login attempt.
+pub fn Attempt.redirect_uri(a: Attempt) -> str {
+    a.listener.redirect_uri.clone()
+}
+
+/// Returns the bound loopback port for this login attempt.
+pub fn Attempt.port(a: Attempt) -> u16 {
+    a.listener.port
+}
+
 /// Runs the single token exchange for `a` so concurrent `wait` and `redeem` share one exchange and one result.
 priv fn attempt_finish(a: Attempt, move code_res: Result<Secret, Error>) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
     let should_run = a.shared.with { mut st =>
@@ -221,6 +235,7 @@ pub fn Attempt.wait(a: Attempt) -> Token needs { http.Client, std.sys.Net, std.s
         a.options.app_name,
         a.options.timeout_ms,
         a.wake,
+        a.provider.require_iss,
     )
     attempt_finish(a, move code_res)?
 }
@@ -230,6 +245,9 @@ pub fn Attempt.redeem(a: Attempt, callback_url: str) -> Token needs { http.Clien
     let trimmed = callback_url.trim()
     if trimmed.is_empty() {
         fail Error.Protocol { detail: "callback URL must not be empty" }
+    }
+    if trimmed.contains("#") {
+        fail Error.Protocol { detail: "callback URL must not contain a fragment" }
     }
     for i in 0u64..trimmed.len() {
         let b = trimmed.byte(i)
@@ -252,9 +270,6 @@ pub fn Attempt.redeem(a: Attempt, callback_url: str) -> Token needs { http.Clien
     if !is_valid_listener_host(host_part, a.listener.host, a.listener.port) {
         fail Error.Protocol { detail: "callback URL host or port does not match this login" }
     }
-    if parsed.target.contains("#") {
-        fail Error.Protocol { detail: "callback URL must not contain a fragment" }
-    }
     let (path, query) = match try parsed.target.split_once("?") {
         .Ok(p) => (p.before.clone(), p.after.clone())
         .Err(_) => (parsed.target.clone(), "")
@@ -262,7 +277,7 @@ pub fn Attempt.redeem(a: Attempt, callback_url: str) -> Token needs { http.Clien
     if path != a.listener.path {
         fail Error.Protocol { detail: "callback URL path does not match this login" }
     }
-    let .Some(code_res) = evaluate_callback_query(query, a.state, a.provider.issuer) else {
+    let .Some(code_res) = evaluate_callback_query(query, a.state, a.provider.issuer, a.provider.require_iss) else {
         fail Error.Protocol { detail: "callback URL state does not match this login" }
     }
     // Wake any concurrent `wait()` so it stops listening immediately.

@@ -2,6 +2,8 @@
 namespace login
 
 priv const MAX_CALLBACK_HEAD_BYTES: u64 = 16_384u64
+priv const MAX_CALLBACK_CONNS: u64 = 64u64
+priv const CALLBACK_CONN_TIMEOUT_NS: u64 = 10_000_000_000u64
 
 priv struct CallbackListener {
     priv v4_raw: i32
@@ -57,7 +59,6 @@ priv fn bind_v4_and_optional_v6(
             .Err(e) => {
                 if e.kind is .Other { code } && code == std.os.EADDRINUSE {
                     std.sys.Net.close(move v4) ?? ()
-                    // If requesting port 0, retry another ephemeral port; otherwise this port is taken.
                     if req_port != 0u16 { return .None }
                 } else {
                     // Host lacks IPv6 loopback (e.g. IPv4-only container); keep IPv4 listener.
@@ -150,43 +151,65 @@ priv fn is_valid_listener_host(host_header: str, expected_host: RedirectHost, po
     }
 }
 
-priv fn decode_query_param(query: str, wanted: str) -> Option<str> {
+priv struct UniqueParam {
+    priv count: u64 = 0u64
+    priv value: str = ""
+}
+
+priv fn count_query_param(query: str, wanted: str) -> UniqueParam {
+    let count: u64 = 0u64
+    let value = ""
     for part in query.split("&") {
         if part.is_empty() { continue }
         let .Ok(pair) = (try part.split_once("=")) else { continue }
         let k = ""
         std.enc.push_percent_decode_form_lossy(mut k, pair.before)
         if k == wanted {
-            let v = ""
-            std.enc.push_percent_decode_form_lossy(mut v, pair.after)
-            return .Some(v)
+            count += 1u64
+            if count == 1u64 {
+                std.enc.push_percent_decode_form_lossy(mut value, pair.after)
+            }
         }
     }
-    .None
+    UniqueParam { count, value }
 }
 
 /// Validates callback query parameters once method, path, and host have been verified.
-/// Returns `.None` when `state` is missing or mismatched (must not end the wait).
+/// Returns `.None` when `state` is missing, duplicated, or mismatched (must not end the wait).
 priv fn evaluate_callback_query(
     query: str,
     expected_state: str,
     expected_issuer: str,
+    require_iss: bool = false,
 ) -> Option<Result<Secret, Error>> {
-    let .Some(got_state) = decode_query_param(query, "state") else {
+    let st = count_query_param(query, "state")
+    if st.count != 1u64 || st.value.is_empty() || !std.crypto.ct_eq(st.value, expected_state) {
         return .None
     }
-    if got_state.is_empty() || !std.crypto.ct_eq(got_state, expected_state) {
-        return .None
+    let iss = count_query_param(query, "iss")
+    if iss.count > 1u64 {
+        return .Some(.Err(Error.Protocol { detail: "callback contains duplicate iss parameter" }))
     }
-    // RFC 9207: when both provider issuer and callback iss are present, they must be equal.
     if !expected_issuer.is_empty() {
-        if decode_query_param(query, "iss") is .Some(got_iss) && got_iss != expected_issuer {
+        if iss.count == 1u64 && iss.value != expected_issuer {
             return .Some(.Err(Error.Protocol { detail: "callback issuer mismatch" }))
         }
+        if require_iss && iss.count == 0u64 {
+            return .Some(.Err(Error.Protocol { detail: "callback missing required iss parameter" }))
+        }
     }
-    if decode_query_param(query, "error") is .Some(raw_err) && !raw_err.is_empty() {
-        let code = sanitize_text(raw_err)
-        let desc = sanitize_text(decode_query_param(query, "error_description") ?? "")
+    let err_p = count_query_param(query, "error")
+    if err_p.count > 1u64 {
+        return .Some(.Err(Error.Protocol { detail: "callback contains duplicate error parameter" }))
+    }
+    let desc_p = count_query_param(query, "error_description")
+    if desc_p.count > 1u64 {
+        return .Some(.Err(Error.Protocol { detail: "callback contains duplicate error_description parameter" }))
+    }
+    if err_p.count == 1u64 && !err_p.value.is_empty() {
+        let cleaned_code = sanitize_text(err_p.value)
+        let code = if cleaned_code.is_empty() { "unknown_error" } else { cleaned_code }
+        let desc = sanitize_text(desc_p.value)
         let err = if code == "access_denied" {
             Error.Denied { code, description: desc }
         } else {
@@ -194,13 +217,14 @@ priv fn evaluate_callback_query(
         }
         return .Some(.Err(err))
     }
-    let .Some(code) = decode_query_param(query, "code") else {
+    let code_p = count_query_param(query, "code")
+    if code_p.count > 1u64 {
+        return .Some(.Err(Error.Protocol { detail: "callback contains duplicate code parameter" }))
+    }
+    if code_p.count == 0u64 || code_p.value.is_empty() {
         return .Some(.Err(Error.Protocol { detail: "callback missing authorization code" }))
     }
-    if code.is_empty() {
-        return .Some(.Err(Error.Protocol { detail: "callback returned empty authorization code" }))
-    }
-    .Some(.Ok(Secret.new(code)))
+    .Some(.Ok(Secret.new(code_p.value)))
 }
 
 priv struct CallbackDecision {
@@ -215,6 +239,37 @@ priv struct CallbackExpect {
     priv state: str
     priv issuer: str
     priv app_name: str
+    priv require_iss: bool = false
+}
+
+priv fn is_http_tchar(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
+        || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_valid_header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0u64..name.len() {
+        if !is_http_tchar(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn trim_http_ows(s: str) -> Option<str> {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b != '\t' && (b < 0x20u8 || b == 0x7Fu8) {
+            return .None
+        }
+    }
+    while start < end && (s.byte(start) == ' ' || s.byte(start) == '\t') { start += 1u64 }
+    while end > start && (s.byte(end - 1u64) == ' ' || s.byte(end - 1u64) == '\t') { end -= 1u64 }
+    .Some(s[start..end].clone())
 }
 
 priv fn evaluate_callback_request(
@@ -234,15 +289,22 @@ priv fn evaluate_callback_request(
             response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP request."),
         }
     }
+    for line in lines {
+        if line.contains("\n") || line.contains("\r") {
+            return CallbackDecision {
+                response: callback_html_response(400u16, app_name, "Bad request", "Invalid line ending in HTTP request."),
+            }
+        }
+    }
     let req_parts = lines[0].split(" ")
-    if req_parts.len() != 3u64 || !req_parts[2].starts_with("HTTP/1.") {
+    if req_parts.len() != 3u64 || (req_parts[2] != "HTTP/1.1" && req_parts[2] != "HTTP/1.0") {
         return CallbackDecision {
             response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP request line."),
         }
     }
     let method = req_parts[0]
     let target = req_parts[1]
-    // Require exactly one Host header matching the listener's own address and port.
+    // Require strictly valid RFC 9110 header syntax and exactly one matching Host header.
     let host_count: u64 = 0u64
     let host_val = ""
     for i in 1u64..lines.len() {
@@ -253,9 +315,19 @@ priv fn evaluate_callback_request(
                 response: callback_html_response(400u16, app_name, "Bad request", "Malformed HTTP header."),
             }
         }
-        if std.text.eq_ignore_ascii_case(kv.before.trim(), "Host") {
+        if !is_valid_header_name(kv.before) {
+            return CallbackDecision {
+                response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP header name."),
+            }
+        }
+        let .Some(val) = trim_http_ows(kv.after) else {
+            return CallbackDecision {
+                response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP header value."),
+            }
+        }
+        if std.text.eq_ignore_ascii_case(kv.before, "Host") {
             host_count += 1u64
-            host_val = kv.after.trim()
+            host_val = val
         }
     }
     if host_count != 1u64 || !is_valid_listener_host(host_val, expect.host, expect.port) {
@@ -282,7 +354,7 @@ priv fn evaluate_callback_request(
             response: callback_html_response(404u16, app_name, "Not found", "This path is not the sign-in callback."),
         }
     }
-    match evaluate_callback_query(query, expect.state, expect.issuer) {
+    match evaluate_callback_query(query, expect.state, expect.issuer, expect.require_iss) {
         .None => CallbackDecision {
             response: callback_html_response(400u16, app_name, "Invalid sign-in state", "This callback does not match the active sign-in session."),
         }
@@ -336,18 +408,24 @@ priv fn cb_serve_conn(
     expect: CallbackExpect,
     deadline_ns: u64,
     done_ch: std.sync.Channel<Result<Secret, Error>>,
+    active_conns: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Poll } {
+    defer { let _ = active_conns.fetch_sub(1u64, .AcqRel) }
     let conn = std.os.from_raw(raw_conn)
     defer { std.sys.Net.close(move conn) ?? () }
     std.sys.Net.set_nonblocking(conn, true) ?? ()
+    let read_deadline = std.num.min<u64>(deadline_ns, std.sync.wait_clock_ns() + CALLBACK_CONN_TIMEOUT_NS)
     let buf = std.bytes.Bytes.new()
     let oversized = false
+    let head_end: u64 = 0u64
     let got_head = false
     loop {
         let end_at = std.bytes.find(buf, 0u64, buf.len(), b"\r\n\r\n")
         if end_at < buf.len() {
             if end_at + 4u64 > MAX_CALLBACK_HEAD_BYTES {
                 oversized = true
+            } else {
+                head_end = end_at
             }
             got_head = true
             break
@@ -357,7 +435,7 @@ priv fn cb_serve_conn(
             got_head = true
             break
         }
-        if !cb_ready(conn, .Readable, deadline_ns) {
+        if !cb_ready(conn, .Readable, read_deadline) {
             return
         }
         let ask = std.num.min<u64>(4096u64, MAX_CALLBACK_HEAD_BYTES + 1u64 - buf.len())
@@ -367,7 +445,7 @@ priv fn cb_serve_conn(
         }
     }
     if !got_head { return }
-    let head = if oversized { "" } else { std.text.from_utf8_lossy(buf.view_of()) }
+    let head = if oversized { "" } else { std.text.from_utf8_lossy(buf.view_of()[0u64..head_end]) }
     let decision = evaluate_callback_request(head, oversized, expect)
     let write_limit = std.num.min<u64>(deadline_ns, std.sync.wait_clock_ns() + 2_000_000_000u64)
     cb_send_all(conn, decision.response, write_limit)
@@ -395,11 +473,13 @@ priv fn callback_wait(
     app_name: str,
     timeout_ms: u64,
     external_wake: std.sync.Channel<Result<Secret, Error>>,
+    require_iss: bool = false,
 ) -> Secret needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Error } {
     let wait_ms = if timeout_ms > 0u64 { timeout_ms } else { 300_000u64 }
     let deadline_ns = std.sync.wait_clock_ns() + wait_ms * 1_000_000u64
     let done_ch = std.sync.Channel.unbounded<Result<Secret, Error>>()
     defer std.sync.Channel.release(move done_ch)
+    let active_conns = std.sync.Atomic.new(0u64)
 
     let v4_fd = std.os.from_raw(l.v4_raw)
     defer { let _ = std.os.into_raw(move v4_fd) }
@@ -411,6 +491,7 @@ priv fn callback_wait(
         state: expected_state.clone(),
         issuer: expected_issuer.clone(),
         app_name: app_name.clone(),
+        require_iss,
     }
     let outcome: Result<Secret, Error> = std.sync.Channel.with_receiver(done_ch, { done_rx =>
         std.sync.Channel.with_receiver(external_wake, { ext_rx =>
@@ -463,9 +544,15 @@ priv fn callback_wait(
                     }
                     if listen_raw >= 0i32 {
                         for conn_raw in accept_ready_fds(listen_raw) {
+                            let prev = active_conns.fetch_add(1u64, .AcqRel)
+                            if prev >= MAX_CALLBACK_CONNS {
+                                let _ = active_conns.fetch_sub(1u64, .AcqRel)
+                                std.sys.Net.close(std.os.from_raw(conn_raw)) ?? ()
+                                continue
+                            }
                             let c = conn_raw
                             workers.push_linear(fork {
-                                cb_serve_conn(c, expect, deadline_ns, done_ch)
+                                cb_serve_conn(c, expect, deadline_ns, done_ch, active_conns)
                             })
                         }
                     }

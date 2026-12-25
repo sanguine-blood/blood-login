@@ -92,11 +92,12 @@ pub struct Provider {
     pub authorize_params: Vec<(str, str)> = []
     pub token_params: Vec<(str, str)> = []
     pub login_needed: Vec<str> = ["invalid_grant"]
+    pub require_iss: bool = false
 }
 
 /// OAuth token bundle returned by login and refresh operations.
 /// `id` is returned when issued by the server and is never written to the store.
-@derive(std.Eq, std.Show)
+@derive(std.Eq)
 pub struct Token {
     pub access: Secret
     pub refresh: Option<Secret> = .None
@@ -106,13 +107,63 @@ pub struct Token {
     pub expires: Option<std.time.Timestamp> = .None
 }
 
+impl std.Show for Token {
+    fn show(t: Token, mut s: str) {
+        s.push("Token { access: <secret>, refresh: ")
+        if t.refresh is .Some(_) { s.push("Some(<secret>)") } else { s.push("None") }
+        s.push(", id: ")
+        if t.id is .Some(_) { s.push("Some(<secret>)") } else { s.push("None") }
+        s.push(", kind: ")
+        s.push(sanitize_text(t.kind))
+        s.push(", scopes: [")
+        for i in 0u64..t.scopes.len() {
+            if i > 0u64 { s.push(", ") }
+            s.push(sanitize_text(t.scopes[i]))
+        }
+        s.push("], expires: ")
+        match t.expires {
+            .Some(ts) => {
+                s.push("Some(")
+                s.push(std.time.format_rfc3339(ts))
+                s.push(")")
+            }
+            .None => s.push("None")
+        }
+        s.push(" }")
+    }
+}
+
 /// Public summary of a stored account returned by `Store.list`. Contains no secrets.
-@derive(std.Eq, std.Show)
+@derive(std.Eq)
 pub struct AccountInfo {
     pub name: str
     pub expires: Option<std.time.Timestamp> = .None
     pub scopes: Vec<str> = []
     pub has_refresh: bool = false
+}
+
+impl std.Show for AccountInfo {
+    fn show(a: AccountInfo, mut s: str) {
+        s.push("AccountInfo { name: ")
+        s.push(sanitize_text(a.name))
+        s.push(", expires: ")
+        match a.expires {
+            .Some(ts) => {
+                s.push("Some(")
+                s.push(std.time.format_rfc3339(ts))
+                s.push(")")
+            }
+            .None => s.push("None")
+        }
+        s.push(", scopes: [")
+        for i in 0u64..a.scopes.len() {
+            if i > 0u64 { s.push(", ") }
+            s.push(sanitize_text(a.scopes[i]))
+        }
+        s.push("], has_refresh: ")
+        s.push(if a.has_refresh { "true" } else { "false" })
+        s.push(" }")
+    }
 }
 
 /// Decision returned by the callback of `Store.update`.
@@ -236,16 +287,57 @@ impl std.Show for Error {
     }
 }
 
-/// Removes ASCII control characters (0x00..0x1F, 0x7F) and Unicode C1 control characters (U+0080..U+009F) so untrusted text cannot inject terminal escapes or newlines.
+/// Removes ASCII control characters (0x00..0x1F, 0x7F), Unicode C1 controls (U+0080..U+009F), Unicode Bidi formatting controls, and Unicode line/paragraph separators so untrusted text cannot inject terminal escapes, newlines, or Trojan-Source spoofing.
 priv fn sanitize_text(text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len())
     for ch in text.chars() {
-        if ch < 0x20u32 || ch == 0x7Fu32 || (ch >= 0x80u32 && ch <= 0x9Fu32) {
-            continue
-        }
+        if is_unsafe_char(ch) { continue }
         push_utf8_char(mut out, ch)
     }
     out.to_str() ?? ""
+}
+
+priv fn is_unsafe_char(ch: u32) -> bool {
+    ch < 0x20u32
+        || ch == 0x7Fu32
+        || (ch >= 0x80u32 && ch <= 0x9Fu32)
+        || ch == 0x061Cu32
+        || ch == 0x200Eu32
+        || ch == 0x200Fu32
+        || ch == 0x2028u32
+        || ch == 0x2029u32
+        || (ch >= 0x202Au32 && ch <= 0x202Eu32)
+        || (ch >= 0x2066u32 && ch <= 0x2069u32)
+}
+
+/// Sanitizes `text` and replaces any non-empty secret (and its URL/form-encoded forms) with `<secret>`.
+priv fn redact_text(text: str, secrets: [str]) -> str {
+    let out = sanitize_text(text)
+    for sec in secrets {
+        if sec.is_empty() { continue }
+        let clean_sec = sanitize_text(sec)
+        if !clean_sec.is_empty() && out.contains(clean_sec) {
+            out = out.replace(clean_sec, "<secret>")
+        }
+        let form_sec = ""
+        std.enc.push_percent(mut form_sec, sec, .Form)
+        if !form_sec.is_empty() && out.contains(form_sec) {
+            out = out.replace(form_sec, "<secret>")
+        }
+        let comp_sec = ""
+        std.enc.push_percent(mut comp_sec, sec, .Component)
+        if !comp_sec.is_empty() && out.contains(comp_sec) {
+            out = out.replace(comp_sec, "<secret>")
+        }
+    }
+    out
+}
+
+priv fn wipe_str_vec(mut xs: Vec<str>) {
+    for x in mut xs {
+        std.text.zeroize(mut x)
+    }
+    xs.clear()
 }
 
 priv fn push_utf8_char(mut out: std.bytes.Bytes, ch: u32) {

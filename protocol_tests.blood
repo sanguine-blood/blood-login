@@ -187,11 +187,11 @@ test "token endpoint sends form, Connection close, token_params, and client auth
 test "parse_token_response handles expires_in, token_type, error shapes, status 200 errors, and control characters" {
     let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
     // Numeric, string, missing, null, zero, negative expires_in.
-    let t_num = parse_token_response(200u16, "{\"access_token\":\"a\",\"expires_in\":120}", now)?
+    let t_num = parse_token_response(200u16, "{\"access_token\":\"a\",\"expires_in\":120}", now, [])?
     assert t_num.expires == .Some(std.time.parse_rfc3339("2026-12-25T00:02:00Z")?)
     assert t_num.kind == "Bearer"
 
-    let t_str = parse_token_response(200u16, "{\"access_token\":\"a\",\"expires_in\":\"300\",\"token_type\":\"BEARER\"}", now)?
+    let t_str = parse_token_response(200u16, "{\"access_token\":\"a\",\"expires_in\":\"300\",\"token_type\":\"BEARER\"}", now, [])?
     assert t_str.expires == .Some(std.time.parse_rfc3339("2026-12-25T00:05:00Z")?)
     assert t_str.kind == "Bearer"
 
@@ -203,7 +203,7 @@ test "parse_token_response handles expires_in, token_type, error shapes, status 
         "{\"access_token\":\"a\",\"expires_in\":\"0\"}",
         "{\"access_token\":\"a\",\"expires_in\":\"-10\"}",
     ] {
-        let t = parse_token_response(200u16, endless, now)?
+        let t = parse_token_response(200u16, endless, now, [])?
         assert t.expires is .None
     }
 
@@ -213,20 +213,24 @@ test "parse_token_response handles expires_in, token_type, error shapes, status 
         "{\"access_token\":\"a\",\"token_type\":\"DPoP\"}",
         "{\"access_token\":\"a\",\"token_type\":123}",
     ] {
-        assert (try parse_token_response(200u16, bad_type, now)) is .Err(.Protocol { .. })
+        assert (try parse_token_response(200u16, bad_type, now, [])) is .Err(.Protocol { .. })
     }
 
     // String error even on HTTP 200, with control chars stripped.
-    let e200 = try parse_token_response(200u16, "{\"error\":\"bad_\\u001b[31mcode\",\"error_description\":\"line1\\r\\nline2\\u0007\",\"access_token\":\"ignored\"}", now)
+    let e200 = try parse_token_response(200u16, "{\"error\":\"bad_\\u001b[31mcode\",\"error_description\":\"line1\\r\\nline2\\u0007\",\"access_token\":\"ignored\"}", now, [])
     assert e200 == .Err(.OAuth { code: "bad_[31mcode", description: "line1line2", status: 200u16 })
 
     // Nested error object (OpenAI/Codex format).
-    let eobj = try parse_token_response(401u16, "{\"error\":{\"code\":\"refresh_token_reused\",\"message\":\"already\\nused\"}}", now)
+    let eobj = try parse_token_response(401u16, "{\"error\":{\"code\":\"refresh_token_reused\",\"message\":\"already\\nused\"}}", now, [])
     assert eobj == .Err(.OAuth { code: "refresh_token_reused", description: "alreadyused", status: 401u16 })
 
     // Top-level code without error member.
-    let etop = try parse_token_response(400u16, "{\"code\":\"refresh_token_expired\",\"message\":\"expired\"}", now)
+    let etop = try parse_token_response(400u16, "{\"code\":\"refresh_token_expired\",\"message\":\"expired\"}", now, [])
     assert etop == .Err(.OAuth { code: "refresh_token_expired", description: "expired", status: 400u16 })
+
+    // 3xx redirect status is refused even when body contains JSON.
+    let eredir = try parse_token_response(302u16, "{\"access_token\":\"should-never-accept\"}", now, [])
+    assert eredir is .Err(.Http { detail }) && detail.contains("redirect")
 }
 
 test "token endpoint refuses redirects, oversized bodies, non-loopback http, and respects timeout" {
@@ -299,7 +303,7 @@ test "parse_token_response property over generated bodies never crashes and neve
         } else {
             "null"
         }
-        match try parse_token_response(status, body, now) {
+        match try parse_token_response(status, body, now, []) {
             .Ok(tok) => !tok.access.is_empty() && tok.kind == "Bearer" && status >= 200u16 && status < 300u16
             .Err(_) => true
         }

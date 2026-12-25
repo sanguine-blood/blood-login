@@ -100,12 +100,31 @@ This program is in `examples/demo` too, as `demo.chatgpt.main`.
 ## Flows and API
 
 - `login.browser(provider, options)` runs the RFC 7636 PKCE S256 authorization code flow over a loopback listener (RFC 8252). It opens the browser through `Browser`, shows the URL through `Prompt`, and returns a `Token` without saving it.
-- `login.Attempt` (`start`, `url`, `wait`, `redeem`, `close`) splits the browser flow into steps for programs with their own interface, needing neither `Browser` nor `Prompt`. `Attempt.redeem(callback_url)` validates a pasted address with the same checks as the listener and ends a concurrent `wait` if another task is waiting.
+- `login.Attempt` (`start`, `url`, `redirect_uri`, `port`, `wait`, `redeem`, `close`) splits the browser flow into steps for programs with their own interface, needing neither `Browser` nor `Prompt`. `Attempt` is linear and must be closed with `Attempt.close(move attempt)`. `Attempt.redeem(callback_url)` validates a pasted address with the same checks as the listener and ends a concurrent `wait` if another task is waiting.
 - `login.device(provider, options)` runs the RFC 8628 device authorization flow, including Google's `verification_url` field and HTTP 428 pending response. It returns a `Token` without saving it.
-- `login.discover(issuer)` fetches RFC 8414 authorization server metadata first and falls back to OpenID Connect Discovery on 404 or 405, validating the `issuer` and endpoints. `Discovery.provider(client_id)` builds a `Provider`.
+- `login.discover(issuer)` fetches RFC 8414 authorization server metadata first and falls back to OpenID Connect Discovery on 404 or 405, validating the `issuer` and endpoints. `Discovery.provider(client_id)` builds a `Provider` and forwards `iss_parameter_supported` to `Provider.require_iss`.
 - `login.token(provider, account)` and `login.token_with(provider, account, timeout_ms)` return the stored token, refreshing it 60 seconds before expiry. `login.renew(provider, account, refused)` and `login.renew_with(...)` return a newer stored token if one already replaced `refused`, and otherwise refresh once, including for tokens without a known expiry. Both need only shareable services (`Store`, `http.Client`, `std.sys.Clock`, `std.tasks.Tasks`) so they run inside `fork` and `PoolTasks`.
 - `login.logout(provider, account)` revokes the refresh token (or access token if there is none) per RFC 7009 when `provider.revoke_url` is set, then removes the local record even if revocation failed.
 - `login.Authorized(config)` wraps `http.Client`, attaches the account's bearer token only to requests matching `config.origins` (scheme, host, and port) that do not already set `Authorization`, refreshes once and repeats once on HTTP 401, and coalesces batch 401 refreshes in `execute_all`.
+- `login.MemoryStore()` is a shareable in-memory `Store` with single-flight refresh coordination. `login.CoordinatedStore()` wraps any custom `Store` layer that implements only `load`, `save`, `remove`, `list`, and `update`, adding in-process single-flight coalescing, failure sharing, and rejected-refresh-token tracking.
+
+## Types, services, and errors
+
+`Provider` configures an OAuth server: `token_url` and `client_id` are required; `authorize_url`, `device_url`, `revoke_url`, and `issuer` default to `""`; `client_secret` defaults to `.None`; `secret_in` defaults to `.Body` (or `.Basic` for HTTP Basic authentication); `scopes`, `authorize_params`, and `token_params` default to empty lists; `redirect` defaults to `Redirect { host: .Ip, ports: [], path: "/callback" }` (any free port on `127.0.0.1`, or `.Localhost` for both `127.0.0.1` and `::1`); `login_needed` defaults to `["invalid_grant"]`; `require_iss` defaults to `false` (when `true` with a non-empty `issuer`, browser callbacks must carry a matching `iss` parameter).
+
+`Token` holds `access: Secret`, `refresh: Option<Secret>`, `id: Option<Secret>`, `kind: str` (`"Bearer"`), `scopes: Vec<str>`, and `expires: Option<std.time.Timestamp>`. `Secret.new(text)` wraps a secret value and `secret.reveal()` returns its text. `BrowserOptions` takes `app_name: str = "login"`, `timeout_ms: u64 = 300_000`, and `token_timeout_ms: u64 = 20_000`. `DeviceOptions` takes `token_timeout_ms: u64 = 20_000` and `max_backoff_secs: u64 = 60`. `AuthorizedConfig` takes `provider: Provider`, `account: str`, `origins: Vec<Origin>` (parsed with `Origin.parse(url)`), and `token_timeout_ms: u64 = 20_000`.
+
+`Browser` has `fn open(url: str) -> bool`, with built-in layers `Browser.System` and `Browser.Never`. `Prompt` has `fn show(step: Step)`, where `Step` is `.OpenBrowser { url, opened }` or `.DeviceCode { verification_uri, verification_uri_complete, user_code, expires_in_secs }` and implements `std.Show`. `Store` provides `load`, `save`, `remove`, `list` (returning `Vec<AccountInfo>`), and atomic `update(account, change)` with `StoreAction` (`.Keep`, `.Save { token }`, `.Remove`).
+
+`Error` has variants `InvalidConfig { detail }`, `Cancelled`, `TimedOut { detail }`, `Denied { code, description }`, `Expired`, `OAuth { code, description, status }`, `LoginNeeded { account, reason }`, `Http { detail }`, `Protocol { detail }`, `Store { path, detail }`, `BindFailed { ports, detail }`, and `RevokeFailed { detail }`.
+
+## Stacking and testing
+
+Place `http.Client.Redirects` outside (to the right of) `login.Authorized` in `provide`, as in `provide { http.Client.Live, login.Authorized(cfg), http.Client.Redirects(rcfg) }`. Do not place `http.Client.Redirects` underneath `login.browser`, `login.device`, `login.token`, `login.renew`, `login.discover`, `login.logout`, or `login.Authorized`: an inner redirect layer follows 307 redirects before `login` sees the 3xx response and refuses it.
+
+In-flight callers waiting on the same refresh share a single network attempt and its failure. Once that refresh finishes, a later call to `token` or `renew` starts a fresh attempt unless the refresh token failed with a code in `login_needed` (which is remembered until the stored record changes).
+
+`http.Client.Live` refuses plain `http://` URLs and private IP addresses. Tests against a local loopback server can provide `http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })` alongside `http.DnsLookup`.
 
 ## Store files and locks
 
@@ -116,16 +135,16 @@ Account names may be any text and never appear directly in filenames. Beside the
 - `<target>.lock`: exclusive advisory lock held only while reading, updating, and replacing the store file, never during network requests.
 - `<target>.refresh-<16-hex>.lock`: per-account refresh lock keyed by the first 16 lowercase hex digits of `SHA-256(account)`, held across a refresh so two processes do not spend the same refresh token.
 - `.<leaf>.blood-tmp-<pid>-<n>`: temporary `0600` file staged by `std.sys.Fs.write` before atomic rename.
-- `<target>.probe.lock`: short-lived `0600` file created and removed by `check_writable` only when the store file does not yet exist.
+- `<target>.probe.lock`: short-lived `0600` file created and removed by `check_writable` before a refresh begins.
 
 Programs that restrict file tools from reading credential files should exclude `<target>`, `<target>.lock`, `<target>.refresh-*.lock`, `<target>.probe.lock`, and `.<leaf>.blood-tmp-*`.
 
 ## Security and limits
 
-- `Secret` prints `<secret>` in `Show` and compares bytes in constant time. Tokens, authorization codes, PKCE verifiers, and client secrets never appear in `Show`, errors, prompts, or listener HTML pages.
-- Every URL in `Provider` and `discover` must use `https`, except `http` on loopback (`127.0.0.0/8`, `localhost`, `::1`) for local tests.
+- `Secret` prints `<secret>` in `Show` and compares bytes in constant time. Tokens, authorization codes, PKCE verifiers, and client secrets never appear in `Show`, errors, prompts, or listener HTML pages, even if a server echoes them back in an error body.
+- Every URL in `Provider` and `discover` must use `https`, except `http` on loopback (`127.0.0.0/8`, `localhost`, `::1`) for local tests. Fragments (`#...`) are rejected.
 - Only a `GET` request to the exact redirect path with a single matching `Host` header and the matching `state` can end the browser callback wait; everything else gets an escaped HTML error page with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy: default-src 'none'`, and changes nothing.
-- Requests to token, device, and revocation endpoints refuse redirects, cap responses at 1 MiB, send `Connection: close`, and strip control characters from server error codes and descriptions.
+- Requests to token, device, and revocation endpoints refuse redirects, cap responses at 1 MiB, send `Connection: close`, and strip control and bidirectional formatting characters from server error codes, descriptions, and scopes.
 - A refresh that has started runs to completion and saves its result even if the caller's scope is cancelled, bounded by its timeout (default 20 seconds). Tasks waiting on another task's refresh return `Error.Cancelled` immediately when cancelled.
 - Not in 0.1.0: ID token signature verification, DPoP, pushed authorization requests, dynamic client registration (RFC 7591), protected resource metadata (RFC 9728), system keychains, and Windows.
 

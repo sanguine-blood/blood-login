@@ -72,7 +72,7 @@ test "callback listener rejects bad methods, paths, hosts, states, oversized hea
             pad.push_str("\r\n\r\n")
             let pad_str = (try pad.to_str()).ok() ?? ""
             let r7 = (try send_raw_http(port, pad_str)).ok() ?? ""
-            assert r7.starts_with("HTTP/1.1 431") || r7.starts_with("HTTP/1.1 400")
+            assert r7.starts_with("HTTP/1.1 431")
             assert_page_headers(r7)
 
             // Finally, a valid callback ends the wait and never leaks the code on the page.
@@ -117,7 +117,7 @@ test "callback listener handles silent and slow connections side by side without
                     }
                     let good_resp = std.tasks.Task.join_ok(move r_good)
                     let bad_resp = std.tasks.Task.join_ok(move r_bad)
-                    assert bad_resp is .Ok(_) || bad_resp is .Err(_)
+                    if bad_resp is .Ok(bt) { assert bt.starts_with("HTTP/1.1 404") }
                     good_resp is .Ok(t) && t.starts_with("HTTP/1.1 200")
                 }
                 (.Ok(s1), .Err(_)) => { srv_fd_close(move s1); false }

@@ -1,0 +1,233 @@
+/// JSON token and OAuth error response parsers.
+namespace login
+
+priv fn json_obj_get(keys: [str], values: [std.json.Value], wanted: str) -> Option<std.json.Value> {
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0u64..n {
+        if keys[i] == wanted {
+            return .Some(values[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn json_obj_str(keys: [str], values: [std.json.Value], wanted: str) -> Option<str> {
+    match json_obj_get(keys, values, wanted) {
+        .Some(.Str { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn parse_expires_seconds(val: std.json.Value) -> Option<i64> {
+    match val {
+        .Number { value } => parse_positive_seconds_str(value.text)
+        .Str { value } => parse_positive_seconds_str(value.trim())
+        _ => .None
+    }
+}
+
+priv fn is_strict_decimal_or_sci(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    if s.byte(0u64) == '-' || s.byte(0u64) == '+' {
+        i = 1u64
+        if i >= s.len() { return false }
+    }
+    let int_digits: u64 = 0u64
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        int_digits += 1u64
+        i += 1u64
+    }
+    if int_digits == 0u64 { return false }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1u64
+        let frac_digits: u64 = 0u64
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            frac_digits += 1u64
+            i += 1u64
+        }
+        if frac_digits == 0u64 { return false }
+    }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1u64
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1u64 }
+        let exp_digits: u64 = 0u64
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            exp_digits += 1u64
+            i += 1u64
+        }
+        if exp_digits == 0u64 { return false }
+    }
+    i == s.len()
+}
+
+priv fn parse_positive_seconds_str(text: str) -> Option<i64> {
+    if text.is_empty() { return .None }
+    let parsed_int: Option<i64> = try std.num.parse_i64(text)
+    if parsed_int is .Some(secs) {
+        return if secs <= 0i64 { .None } else { .Some(secs) }
+    }
+    if !is_strict_decimal_or_sci(text) {
+        return .None
+    }
+    let parsed_f: Option<f64> = try std.num.parse_f64(text)
+    let .Some(f) = parsed_f else { return .None }
+    if f != f || f < 1.0f64 || f > 4_000_000_000.0f64 {
+        return .None
+    }
+    let secs = f.to_i64()
+    if secs <= 0i64 { .None } else { .Some(secs) }
+}
+
+priv fn compute_expiry(now: std.time.Timestamp, secs: i64) -> Option<std.time.Timestamp> {
+    if secs <= 0i64 || secs > 4_000_000_000i64 {
+        return .None
+    }
+    match try std.time.add(now, std.time.seconds(secs)) {
+        .Ok(ts) => .Some(ts)
+        .Err(_) => .None
+    }
+}
+
+priv fn parse_oauth_error_from_obj(
+    status: u16,
+    keys: [str],
+    values: [std.json.Value],
+    has_success_payload: bool,
+    secrets: [str],
+) -> Option<Error> {
+    let top_desc = json_obj_str(keys, values, "error_description")
+        ?? json_obj_str(keys, values, "message")
+        ?? json_obj_str(keys, values, "description")
+        ?? ""
+    if json_obj_get(keys, values, "error") is .Some(err_val) {
+        if !(err_val is .Null) {
+            match err_val {
+                .Str { value } => {
+                    let code = redact_text(value, secrets)
+                    let final_code = if code.is_empty() { "unknown_error" } else { code }
+                    return .Some(Error.OAuth { code: final_code, description: redact_text(top_desc, secrets), status })
+                }
+                .Object { keys: ekeys, values: evals } => {
+                    let raw_code = json_obj_str(ekeys.view_of(), evals.view_of(), "code")
+                        ?? json_obj_str(ekeys.view_of(), evals.view_of(), "error")
+                        ?? "unknown_error"
+                    let raw_desc = json_obj_str(ekeys.view_of(), evals.view_of(), "message")
+                        ?? json_obj_str(ekeys.view_of(), evals.view_of(), "description")
+                        ?? json_obj_str(ekeys.view_of(), evals.view_of(), "error_description")
+                        ?? top_desc
+                    let code = redact_text(raw_code, secrets)
+                    let final_code = if code.is_empty() { "unknown_error" } else { code }
+                    return .Some(Error.OAuth { code: final_code, description: redact_text(raw_desc, secrets), status })
+                }
+                _ => {
+                    let raw_code = json_obj_str(keys, values, "code") ?? "unknown_error"
+                    let code = redact_text(raw_code, secrets)
+                    let final_code = if code.is_empty() { "unknown_error" } else { code }
+                    return .Some(Error.OAuth { code: final_code, description: redact_text(top_desc, secrets), status })
+                }
+            }
+        }
+    }
+    if status < 200u16 || status >= 300u16 || !has_success_payload {
+        if json_obj_str(keys, values, "code") is .Some(raw_code) && !raw_code.is_empty() {
+            let code = redact_text(raw_code, secrets)
+            let final_code = if code.is_empty() { "unknown_error" } else { code }
+            return .Some(Error.OAuth { code: final_code, description: redact_text(top_desc, secrets), status })
+        }
+    }
+    .None
+}
+
+priv fn is_valid_bearer_value(tok: str) -> bool {
+    if tok.is_empty() { return false }
+    for i in 0u64..tok.len() {
+        let b = tok.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 { return false }
+    }
+    true
+}
+
+priv fn parse_token_response(
+    status: u16,
+    body: str,
+    now: std.time.Timestamp,
+    secrets: [str],
+) -> Token fails { Error } {
+    if status >= 300u16 && status < 400u16 {
+        fail Error.Http { detail: "token endpoint redirect refused (HTTP $status)" }
+    }
+    let root = match try std.json.decode<std.json.Value>(body) {
+        .Ok(v) => move v
+        .Err(_) => {
+            if status >= 200u16 && status < 300u16 {
+                fail Error.Protocol { detail: "token response is not valid JSON" }
+            } else {
+                fail Error.Http { detail: "token endpoint returned HTTP $status" }
+            }
+        }
+    }
+    let .Object { keys, values } = move root else {
+        if status >= 200u16 && status < 300u16 {
+            fail Error.Protocol { detail: "token response is not a JSON object" }
+        } else {
+            fail Error.Http { detail: "token endpoint returned HTTP $status" }
+        }
+    }
+    let ks = keys.view_of()
+    let vs = values.view_of()
+    let has_access = match json_obj_str(ks, vs, "access_token") {
+        .Some(a) => !a.is_empty()
+        .None => false
+    }
+    if parse_oauth_error_from_obj(status, ks, vs, has_access, secrets) is .Some(err) {
+        fail err
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail Error.Http { detail: "token endpoint returned HTTP $status" }
+    }
+    let access_str = match json_obj_str(ks, vs, "access_token") {
+        .Some(a) if !a.is_empty() => a
+        _ => fail Error.Protocol { detail: "token response missing access_token" }
+    }
+    if !is_valid_bearer_value(access_str) {
+        fail Error.Protocol { detail: "token response contains invalid characters in access_token" }
+    }
+    let kind = match json_obj_get(ks, vs, "token_type") {
+        .None | .Some(.Null) => "Bearer"
+        .Some(.Str { value }) if std.text.eq_ignore_ascii_case(value, "bearer") => "Bearer"
+        _ => fail Error.Protocol { detail: "unsupported token_type in token response" }
+    }
+    let refresh: Option<Secret> = match json_obj_str(ks, vs, "refresh_token") {
+        .Some(rt) if !rt.is_empty() => .Some(Secret.new(rt))
+        _ => .None
+    }
+    let id: Option<Secret> = match json_obj_str(ks, vs, "id_token") {
+        .Some(it) if !it.is_empty() => .Some(Secret.new(it))
+        _ => .None
+    }
+    let expires: Option<std.time.Timestamp> = match json_obj_get(ks, vs, "expires_in") {
+        .Some(v) => match parse_expires_seconds(v) {
+            .Some(secs) => compute_expiry(now, secs)
+            .None => .None
+        }
+        .None => .None
+    }
+    let scopes: Vec<str> = []
+    if json_obj_str(ks, vs, "scope") is .Some(sc) {
+        for part in sc.split(" ") {
+            let clean = sanitize_text(part)
+            if !clean.is_empty() {
+                scopes.push(clean)
+            }
+        }
+    }
+    Token {
+        access: Secret.new(access_str),
+        refresh,
+        id,
+        kind,
+        scopes,
+        expires,
+    }
+}

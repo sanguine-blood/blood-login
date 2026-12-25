@@ -82,7 +82,7 @@ priv fn authz_error_to_client(req: http.ClientRequest, err: Error) -> http.Clien
 }
 
 priv fn should_authorize(req: http.ClientRequest, origins: [Origin]) -> bool {
-    if req.headers.get("Authorization") is .Some(_) {
+    if req.headers.contains("Authorization") {
         return false
     }
     origin_matches_url(origins, req.url)
@@ -115,11 +115,12 @@ priv fn authz_open(
     }
     let used_access = tok.access
     let req1 = clone_request_with_bearer(req, used_access)?
+    defer http.internal.zeroize_client_request(mut req1)
     let opened1 = http.Client.open(req1)?
     if opened1.status != 401u16 {
         return move opened1
     }
-    // Close the first 401 body quietly, refresh once, and repeat once.
+    // Close the first 401 body before refreshing once and repeating once.
     let (_, _, body1) = http.OpenedResponse.into_parts(move opened1)
     http.Client.close_body(move body1) ?? ()
     let fresh = match try renew_with(config.provider, config.account, used_access, config.token_timeout_ms) {
@@ -127,6 +128,7 @@ priv fn authz_open(
         .Err(e) => fail authz_error_to_client(req, e)
     }
     let req2 = clone_request_with_bearer(req, fresh.access)?
+    defer http.internal.zeroize_client_request(mut req2)
     http.Client.open(req2)?
 }
 
@@ -169,21 +171,23 @@ priv fn authz_execute_all(
             .Err(e) => results.push(.Err(authz_error_to_client(reqs[i], e)))
         }
     }
-    let wave1_out = http.Client.execute_all(wave1.view_of(), max_in_flight)
     let retry_slots: Vec<u64> = []
-    for j in 0u64..wave1_slots.len() {
-        let slot = wave1_slots[j]
-        if j < wave1_out.len() {
-            let res = wave1_out[j].clone()
-            let is_401 = match res {
-                .Ok(resp) => resp.status == 401u16
-                .Err(.Response { status, .. }) => status == 401u16
-                .Err(_) => false
+    if !wave1.is_empty() {
+        let wave1_out = http.Client.execute_all(wave1.view_of(), max_in_flight)
+        for j in 0u64..wave1_slots.len() {
+            let slot = wave1_slots[j]
+            if j < wave1_out.len() {
+                let res = wave1_out[j].clone()
+                let is_401 = match res {
+                    .Ok(resp) => resp.status == 401u16
+                    .Err(.Response { status, .. }) => status == 401u16
+                    .Err(_) => false
+                }
+                if wants_auth[slot] && is_401 {
+                    retry_slots.push(slot)
+                }
+                results[slot] = res
             }
-            if wants_auth[slot] && is_401 {
-                retry_slots.push(slot)
-            }
-            results[slot] = res
         }
     }
     if retry_slots.is_empty() {
