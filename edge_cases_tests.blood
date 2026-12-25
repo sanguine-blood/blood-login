@@ -215,7 +215,11 @@ test "renew fires only one refresh for coalesced callers even when server return
             json_reply(200u16, "{\"access_token\":\"extra-should-not-fire\",\"refresh_token\":\"rt-3\",\"expires_in\":3600}"),
         ]) { srv =>
             let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
-            provide { MemoryStore() } {
+            let entered_ch = std.sync.Channel.new<()>(4u64)
+            defer std.sync.Channel.release(move entered_ch)
+            let joined_ch = std.sync.Channel.new<()>(8u64)
+            defer std.sync.Channel.release(move joined_ch)
+            provide { MemoryStore(), SignalLockStore(move entered_ch.sink(), move joined_ch.sink()) } {
                 Store.save("acct", Token { access: Secret.new("same-tok"), refresh: .Some(Secret.new("rt-1")) })?
                 scope {
                     let tasks = Vec.new_linear<std.tasks.Task<Result<Token, Error>, std.tasks.NoError>>()
@@ -223,6 +227,7 @@ test "renew fires only one refresh for coalesced callers even when server return
                         tasks.push_linear(fork { try renew(prov, "acct", Secret.new("same-tok")) })
                     }
                     let arrived = srv.wait_requests(1u64)
+                    for _ in 0u64..3u64 { assert (try joined_ch.recv()) is .Ok(_) }
                     srv.release()
                     tasks.drain_with { move t =>
                         let r = std.tasks.Task.join_ok(move t)
