@@ -14,35 +14,85 @@ priv fn secret_sha256_hex(s: Secret) -> str {
     std.enc.hex_str(std.crypto.sha256(raw))
 }
 
-priv fn token_commit_fingerprint(tok: Token) -> str {
-    let acc = tok.access.reveal()
-    defer std.text.zeroize(mut acc)
-    let rt = match tok.refresh {
-        .Some(r) => r.reveal()
-        .None => ""
-    }
-    defer std.text.zeroize(mut rt)
-    let exp = match tok.expires {
-        .Some(ts) => std.time.format_rfc3339(ts)
-        .None => ""
-    }
-    let payload = "${acc}\n${rt}\n${exp}"
-    defer std.text.zeroize(mut payload)
-    std.enc.hex_str(std.crypto.sha256(payload))
+priv fn push_len_prefixed_str(mut out: std.bytes.Bytes, s: str) {
+    let len_txt = std.text.show(s.len())
+    out.push_str(len_txt)
+    out.push_byte(':')
+    out.push_str(s)
+    out.push_byte(';')
 }
 
-priv fn read_refresh_commit_file(path: str, account: str) -> RefreshCommit needs { std.sys.Fs } {
-    let .Ok(resolved) = (try resolve_store_path(path)) else { return RefreshCommit {} }
+priv fn token_commit_fingerprint(tok: Token) -> str {
+    let buf = std.bytes.Bytes.new()
+    let acc = tok.access.reveal()
+    defer std.text.zeroize(mut acc)
+    push_len_prefixed_str(mut buf, acc)
+    match tok.refresh {
+        .Some(r) => {
+            buf.push_byte('1')
+            let rs = r.reveal()
+            defer std.text.zeroize(mut rs)
+            push_len_prefixed_str(mut buf, rs)
+        }
+        .None => buf.push_str("0;")
+    }
+    push_len_prefixed_str(mut buf, tok.kind)
+    match tok.expires {
+        .Some(ts) => {
+            buf.push_byte('1')
+            push_len_prefixed_str(mut buf, std.time.format_rfc3339(ts))
+        }
+        .None => buf.push_str("0;")
+    }
+    buf.push_str(std.text.show(tok.scopes.len()))
+    buf.push_byte(':')
+    for sc in tok.scopes {
+        push_len_prefixed_str(mut buf, sc)
+    }
+    let raw_str = buf.to_str() ?? ""
+    defer std.text.zeroize(mut raw_str)
+    let buf_vec = std.bytes.Bytes.into_vec(move buf)
+    defer std.crypto.Wipe.wipe_in_place(mut buf_vec)
+    std.enc.hex_str(std.crypto.sha256(raw_str))
+}
+
+priv fn is_sha256_hex_64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn read_refresh_commit_file(path: str, account: str) -> RefreshCommit needs { std.sys.Fs } fails { Error } {
+    let resolved = resolve_store_path(path)?
     let state_path = "${resolved}.refresh-${account_lock_suffix(account)}.state"
-    let .Ok(st) = (try std.sys.Fs.lstat(state_path)) else { return RefreshCommit {} }
-    if st.kind != .File { return RefreshCommit {} }
-    let .Ok(raw_bytes) = (try std.sys.Fs.read_regular_bounded(state_path, 512u64)) else { return RefreshCommit {} }
-    let .Ok(raw) = (try raw_bytes.to_str()) else { return RefreshCommit {} }
+    let raw_res = try std.sys.Fs.read_regular_bounded_nofollow(state_path, 512u64)
+    let raw_bytes = match move raw_res {
+        .Ok(b) => move b
+        .Err(e) => {
+            if e.kind is .NotFound { return RefreshCommit {} }
+            fail Error.Store { path: path.clone(), detail: "refresh state file is invalid or unreadable: ${io_kind_detail(e)}" }
+        }
+    }
+    let raw = match try raw_bytes.to_str() {
+        .Ok(s) => move s
+        .Err(_) => fail Error.Store { path: path.clone(), detail: "refresh state file contains invalid UTF-8" }
+    }
     let lines: Vec<str> = []
     for part in raw.split("\n") { lines.push(part.clone()) }
-    if lines.len() < 3u64 { return RefreshCommit {} }
+    if lines.len() < 3u64 {
+        fail Error.Store { path: path.clone(), detail: "refresh state file is corrupt" }
+    }
     let gen_opt: Option<u64> = try std.num.parse_u64(lines[0])
-    let .Some(gen) = gen_opt else { return RefreshCommit {} }
+    let .Some(gen) = gen_opt else {
+        fail Error.Store { path: path.clone(), detail: "refresh state file has invalid generation" }
+    }
+    if !is_sha256_hex_64(lines[1]) || !is_sha256_hex_64(lines[2]) {
+        fail Error.Store { path: path.clone(), detail: "refresh state file has invalid hash" }
+    }
     RefreshCommit { gen, replaced_hash: lines[1].clone(), new_hash: lines[2].clone() }
 }
 
@@ -50,16 +100,24 @@ priv fn write_refresh_commit_file(
     path: str,
     account: str,
     commit: RefreshCommit,
-) needs { std.sys.Fs } {
-    let .Ok(resolved) = (try resolve_store_path(path)) else { return }
+) needs { std.sys.Fs } fails { Error } {
+    let resolved = resolve_store_path(path)?
     let state_path = "${resolved}.refresh-${account_lock_suffix(account)}.state"
-    if (try std.sys.Fs.lstat(state_path)) is .Ok(st) && st.kind != .File { return }
-    let next_gen = read_refresh_commit_file(path, account).gen + 1u64
+    match try std.sys.Fs.lstat(state_path) {
+        .Ok(st) if st.kind != .File => {
+            fail Error.Store { path: path.clone(), detail: "refresh state path is not a regular file" }
+        }
+        .Ok(_) => ()
+        .Err(e) if e.kind is .NotFound => ()
+        .Err(e) => fail Error.Store { path: path.clone(), detail: "failed to inspect refresh state: ${io_kind_detail(e)}" }
+    }
+    let next_gen = read_refresh_commit_file(path, account)?.gen + 1u64
     let text = "${next_gen}\n${commit.replaced_hash}\n${commit.new_hash}\n"
     let bytes = std.bytes.of_str(text)
-    if (try std.sys.Fs.write(state_path, bytes)) is .Ok(_) {
-        let _ = (try enforce_mode_0600(state_path, path)).ok()
+    if (try std.sys.Fs.write(state_path, bytes)) is .Err(e) {
+        fail Error.Store { path: path.clone(), detail: "failed to write refresh state: ${io_kind_detail(e)}" }
     }
+    enforce_mode_0600(state_path, path)?
 }
 
 /// Outcome delivered from a refresh flight leader to waiting followers.
@@ -303,7 +361,9 @@ priv fn execute_and_save_refresh(
             if wrote_ours {
                 let rep_hash = secret_sha256_hex(replaced_tok.access)
                 let new_hash = token_commit_fingerprint(final_tok)
-                Store.record_refresh_commit(account, rep_hash, new_hash)
+                if (try Store.record_refresh_commit(account, rep_hash, new_hash)) is .Err(e) {
+                    return FlightResult { outcome: .Err(e) }
+                }
                 FlightResult {
                     outcome: .Ok(Token { id: returned_id, ..final_tok }),
                     refreshed_access_hash: .Some(rep_hash),
@@ -356,7 +416,10 @@ priv fn lead_refresh(
     if token_will_do(cur, goal, std.sys.Clock.wall()) {
         return FlightResult { outcome: .Ok(cur) }
     }
-    let commit = Store.read_refresh_commit(account)
+    let commit = match try Store.read_refresh_commit(account) {
+        .Ok(c) => move c
+        .Err(e) => return FlightResult { outcome: .Err(e) }
+    }
     if peer_commit_matches(commit, epoch_before, cur, goal) {
         return FlightResult {
             outcome: .Ok(cur),

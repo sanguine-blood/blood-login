@@ -68,10 +68,10 @@ pub layer CoordinatedStore(): Store needs { Store } {
         })?
     }
     fn refresh_epoch(account: str) -> u64 { Store.refresh_epoch(account) }
-    fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) {
-        Store.record_refresh_commit(account, replaced_hash, new_hash)
+    fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) fails { Error } {
+        Store.record_refresh_commit(account, replaced_hash, new_hash)?
     }
-    fn read_refresh_commit(account: str) -> RefreshCommit { Store.read_refresh_commit(account) }
+    fn read_refresh_commit(account: str) -> RefreshCommit fails { Error } { Store.read_refresh_commit(account)? }
 }
 
 priv struct MemStoreState {

@@ -134,10 +134,11 @@ Account names may be any text and never appear directly in filenames. Beside the
 
 - `<target>.lock`: exclusive advisory lock held only while reading, updating, and replacing the store file, never during network requests.
 - `<target>.refresh-<16-hex>.lock`: per-account refresh lock keyed by the first 16 lowercase hex digits of `SHA-256(account)`, held across a refresh so two processes do not spend the same refresh token.
-- `.<leaf>.blood-tmp-<pid>-<n>`: temporary `0600` file staged by `std.sys.Fs.write` before atomic rename.
+- `<target>.refresh-<16-hex>.state`: `0600` cross-process refresh coordination state holding a monotonic generation counter and SHA-256 hashes (never raw tokens) so waiting processes can consume a just-committed refresh once; this file may remain after logout.
+- `.<leaf>.blood-tmp-<pid>-<n>` (and `.<leaf>*.blood-tmp-*` for `.state`): temporary `0600` files staged by `std.sys.Fs.write` before atomic rename.
 - `<target>.probe.lock`: short-lived `0600` file created and removed by `check_writable` before a refresh begins.
 
-Programs that restrict file tools from reading credential files should exclude `<target>`, `<target>.lock`, `<target>.refresh-*.lock`, `<target>.probe.lock`, and `.<leaf>.blood-tmp-*`.
+Programs that restrict file tools from reading credential files should exclude `<target>`, `<target>.lock`, `<target>.refresh-*.lock`, `<target>.refresh-*.state`, `<target>.probe.lock`, and `.<leaf>*.blood-tmp-*`.
 
 ## Security and limits
 

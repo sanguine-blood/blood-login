@@ -43,9 +43,9 @@ pub shareable service Store {
     /// Returns the monotonic cross-process refresh commit generation for `account` (0 when unsupported or no commit recorded yet).
     priv fn refresh_epoch(_account: str) -> u64 { 0u64 }
     /// Records a committed refresh for `account` while holding its cross-process refresh lock.
-    priv fn record_refresh_commit(_account: str, _replaced_hash: str, _new_hash: str) { () }
-    /// Reads the latest cross-process committed refresh marker for `account`.
-    priv fn read_refresh_commit(_account: str) -> RefreshCommit { RefreshCommit {} }
+    priv fn record_refresh_commit(_account: str, _replaced_hash: str, _new_hash: str) fails { Error } { () }
+    /// Reads and validates the latest cross-process committed refresh marker for `account`.
+    priv fn read_refresh_commit(_account: str) -> RefreshCommit fails { Error } { RefreshCommit {} }
 }
 
 priv struct RefreshLockTable {
@@ -550,9 +550,16 @@ pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
         }
         cur
     }
-    fn refresh_epoch(account: str) -> u64 { read_refresh_commit_file(path, account).gen }
-    fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) {
-        write_refresh_commit_file(path, account, RefreshCommit { replaced_hash: replaced_hash.clone(), new_hash: new_hash.clone() })
+    fn refresh_epoch(account: str) -> u64 {
+        match try read_refresh_commit_file(path, account) {
+            .Ok(c) => c.gen
+            .Err(_) => 0u64
+        }
     }
-    fn read_refresh_commit(account: str) -> RefreshCommit { read_refresh_commit_file(path, account) }
+    fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) fails { Error } {
+        write_refresh_commit_file(path, account, RefreshCommit { replaced_hash: replaced_hash.clone(), new_hash: new_hash.clone() })?
+    }
+    fn read_refresh_commit(account: str) -> RefreshCommit fails { Error } {
+        read_refresh_commit_file(path, account)?
+    }
 }

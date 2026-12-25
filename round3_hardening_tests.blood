@@ -397,3 +397,132 @@ test "duplicate error/code keys, FileStore write validation, Origin/AuthorizedCo
         }?
     }
 }
+
+test "refresh state rejects symlink, directory, FIFO, and mid-refresh state failures without silently dropping coordination" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-statefail-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+        let suffix = account_lock_suffix("a")
+
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"should-not-send\",\"refresh_token\":\"rt-2\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+
+            // 1. Pre-planted directory at `.state`: valid token still succeeds fast-path, but refresh fails Error.Store before HTTP.
+            let sp_dir = tmp.join("s_dir.json")?
+            provide { FileStore(sp_dir) } {
+                Store.save("a", Token { access: Secret.new("good-cached"), refresh: .Some(Secret.new("rt-1")), expires: .Some(future) })?
+                std.sys.Fs.create_dir_mode("${sp_dir}.refresh-${suffix}.state", 0o700u32)?
+                assert token(prov, "a")?.access.reveal() == "good-cached"
+                assert (try renew(prov, "a", Secret.new("good-cached"))) is .Err(.Store { .. })
+            }
+
+            // 2. Pre-planted symlink at `.state`: refresh fails Error.Store before HTTP.
+            let sp_sym = tmp.join("s_sym.json")?
+            let target = tmp.join("sym_target.txt")?
+            std.sys.write_text(target, "1\n0\n0\n")?
+            provide { FileStore(sp_sym) } {
+                Store.save("a", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                std.sys.Fs.symlink(target, "${sp_sym}.refresh-${suffix}.state")?
+                assert (try token(prov, "a")) is .Err(.Store { .. })
+            }
+
+            // 3. Pre-planted FIFO at `.state` (where mkfifo is available): refresh fails Error.Store before HTTP without hanging.
+            let sp_fifo = tmp.join("s_fifo.json")?
+            let fifo_state = "${sp_fifo}.refresh-${suffix}.state"
+            let mk_cmd = std.sys.command("mkfifo")
+            mk_cmd.args = [fifo_state.clone()]
+            let mk = try std.sys.Process.run_status(mk_cmd)
+            if mk is .Ok(st) && st.status is .Code { code: 0u8 } {
+                provide { FileStore(sp_fifo) } {
+                    Store.save("a", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                    assert (try token(prov, "a")) is .Err(.Store { .. })
+                }
+            }
+            assert srv.request_count() == 0u64
+        }?
+
+        // 4. Directory planted at `.state` mid-HTTP: new token is still saved in store, AND state-write failure is propagated as Error.Store.
+        let sp_mid = tmp.join("s_mid.json")?
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"saved-mid\",\"refresh_token\":\"rt-2\",\"expires_in\":3600}" },
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(sp_mid) } {
+                Store.save("a", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                let res: Result<Token, Error> = scope {
+                    let t1 = fork { try token(prov, "a") }
+                    assert srv.wait_requests(1u64)
+                    let planted = (try std.sys.Fs.create_dir_mode("${sp_mid}.refresh-${suffix}.state", 0o700u32)) is .Ok(_)
+                    srv.release()
+                    let r = std.tasks.Task.join_ok(move t1)
+                    assert planted
+                    r
+                }
+                assert res is .Err(.Store { .. })
+                // Rotated token was already safely committed to the store file.
+                assert Store.load("a")? is .Some(t) && t.access.reveal() == "saved-mid"
+            }
+        }?
+    }
+}
+
+test "nested duplicate error.code classifies LoginNeeded and token_commit_fingerprint covers scopes, kind, and delimiters" {
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+
+    // 1. Nested duplicate error.code with leading null or empty string still classifies as invalid_grant.
+    for body in [
+        "{\"error\":{\"code\":null,\"code\":\"invalid_grant\"}}",
+        "{\"error\":{\"code\":\"\",\"code\":\"invalid_grant\"}}",
+        "{\"error\":123,\"code\":null,\"code\":\"invalid_grant\"}",
+    ] {
+        let r = try parse_token_response_raw(401u16, body, now, [])
+        assert r is .Err(ce) && ce.raw_code == "invalid_grant"
+    }
+
+    // 2. Public token() treats nested duplicate error.code as LoginNeeded and caches dead refresh token (1 request total).
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            json_reply(401u16, "{\"error\":{\"code\":null,\"code\":\"invalid_grant\",\"message\":\"revoked\"}}"),
+            json_reply(200u16, "{\"access_token\":\"must-not-run\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-nested")), expires: .Some(expired) })?
+                assert (try token(prov, "a")) is .Err(.LoginNeeded { account: "a", .. })
+                assert (try token(prov, "a")) is .Err(.LoginNeeded { account: "a", .. })
+            }
+            assert srv.request_count() == 1u64
+        }?
+    }
+
+    // 3. Full committed token fingerprint distinguishes scopes, kind, and delimiter collisions.
+    let t_ref = Token {
+        access: Secret.new("same"),
+        refresh: .Some(Secret.new("rt2")),
+        scopes: ["from-refresh"],
+        expires: .Some(now),
+    }
+    let t_sign = Token {
+        access: Secret.new("same"),
+        refresh: .Some(Secret.new("rt2")),
+        scopes: ["concurrent-sign-in"],
+        expires: .Some(now),
+    }
+    let commit = RefreshCommit {
+        gen: 1u64,
+        replaced_hash: secret_sha256_hex(Secret.new("same")),
+        new_hash: token_commit_fingerprint(t_ref),
+    }
+    assert !peer_commit_matches(commit, 0u64, t_sign, .Refused { access: Secret.new("same") })
+    assert token_commit_fingerprint(Token { access: Secret.new("a\nb"), refresh: .Some(Secret.new("c")) })
+        != token_commit_fingerprint(Token { access: Secret.new("a"), refresh: .Some(Secret.new("b\nc")) })
+    assert token_commit_fingerprint(Token { access: Secret.new("x"), scopes: ["a", "b"] })
+        != token_commit_fingerprint(Token { access: Secret.new("x"), scopes: ["a\nb"] })
+    assert token_commit_fingerprint(Token { access: Secret.new("x"), kind: "Bearer" })
+        != token_commit_fingerprint(Token { access: Secret.new("x"), kind: "Other" })
+}

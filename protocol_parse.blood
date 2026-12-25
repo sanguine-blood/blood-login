@@ -132,16 +132,16 @@ priv fn parse_error_member(
         .Object { keys: ekeys, values: evals } => {
             let eks = ekeys.view_of()
             let evs = evals.view_of()
-            let raw_code = json_obj_str(eks, evs, "code")
-                ?? json_obj_str(eks, evs, "error")
+            let raw_code = json_obj_first_nonempty_str(eks, evs, "code")
+                ?? json_obj_first_nonempty_str(eks, evs, "error")
                 ?? "unknown_error"
-            let raw_desc = json_obj_str(eks, evs, "message")
-                ?? json_obj_str(eks, evs, "description")
-                ?? json_obj_str(eks, evs, "error_description")
+            let raw_desc = json_obj_first_nonempty_str(eks, evs, "message")
+                ?? json_obj_first_nonempty_str(eks, evs, "description")
+                ?? json_obj_first_nonempty_str(eks, evs, "error_description")
                 ?? top_desc
             make_classified_oauth_error(status, raw_code, raw_desc, secrets)
         }
-        _ => make_classified_oauth_error(status, json_obj_str(keys, values, "code") ?? "unknown_error", top_desc, secrets)
+        _ => make_classified_oauth_error(status, json_obj_first_nonempty_str(keys, values, "code") ?? "unknown_error", top_desc, secrets)
     }
 }
 
