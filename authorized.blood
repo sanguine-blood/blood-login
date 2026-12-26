@@ -174,47 +174,56 @@ priv fn collect_authz_secrets(provider: Provider, tokens: [Token]) -> Vec<str> {
     out
 }
 
-priv fn redact_request_error(move kind: http.RequestError, secrets: [str]) -> http.RequestError {
+// A BodyHandle is opaque and the token may have rotated or been removed. Hide arbitrary stream error text without retaining credentials.
+priv fn client_error_text(value: str, secrets: [str], streaming: bool) -> str {
+    if streaming { "<redacted>" } else { redact_text(value, secrets) }
+}
+
+priv fn redact_request_error(move kind: http.RequestError, secrets: [str], streaming: bool) -> http.RequestError {
     match move kind {
-        .InvalidUrl { detail } => .InvalidUrl { detail: redact_text(detail, secrets) }
-        .InvalidHeader { err } => .InvalidHeader { err }
+        .InvalidUrl { detail } => .InvalidUrl { detail: client_error_text(detail, secrets, streaming) }
+        .InvalidHeader { err } => .InvalidHeader { err: match move err {
+            .BadNameByte { name, at, byte } => .BadNameByte { name: client_error_text(name, secrets, streaming), at, byte }
+            .BadValueByte { name, at, byte } => .BadValueByte { name: client_error_text(name, secrets, streaming), at, byte }
+            other => other
+        } }
         .Insecure => .Insecure
-        .Downgrade { target } => .Downgrade { target: redact_text(target, secrets) }
-        .BadRedirect { detail } => .BadRedirect { detail: redact_text(detail, secrets) }
+        .Downgrade { target } => .Downgrade { target: client_error_text(target, secrets, streaming) }
+        .BadRedirect { detail } => .BadRedirect { detail: client_error_text(detail, secrets, streaming) }
         .TooManyRedirects { max } => .TooManyRedirects { max }
-        .Connect { detail } => .Connect { detail: redact_text(detail, secrets) }
-        .Dns { host, detail } => .Dns { host: redact_text(host, secrets), detail: redact_text(detail, secrets) }
-        .Tls { kind: tk, detail } => .Tls { kind: tk, detail: redact_text(detail, secrets) }
+        .Connect { detail } => .Connect { detail: client_error_text(detail, secrets, streaming) }
+        .Dns { host, detail } => .Dns { host: client_error_text(host, secrets, streaming), detail: client_error_text(detail, secrets, streaming) }
+        .Tls { kind: tk, detail } => .Tls { kind: tk, detail: client_error_text(detail, secrets, streaming) }
         .Timeout { phase } => .Timeout { phase }
         .Cancelled => .Cancelled
-        .Transport { detail } => .Transport { detail: redact_text(detail, secrets) }
-        .BodyRead { detail } => .BodyRead { detail: redact_text(detail, secrets) }
+        .Transport { detail } => .Transport { detail: client_error_text(detail, secrets, streaming) }
+        .BodyRead { detail } => .BodyRead { detail: client_error_text(detail, secrets, streaming) }
     }
 }
 
-priv fn redact_response_error(kind: http.ResponseError, secrets: [str]) -> http.ResponseError {
+priv fn redact_response_error(kind: http.ResponseError, secrets: [str], streaming: bool) -> http.ResponseError {
     match kind {
         .Status => .Status
         .BodyTooLarge { seen, max } => .BodyTooLarge { seen, max }
-        .Decode { detail } => .Decode { detail: redact_text(detail, secrets) }
-        .Malformed { detail } => .Malformed { detail: redact_text(detail, secrets) }
+        .Decode { detail } => .Decode { detail: client_error_text(detail, secrets, streaming) }
+        .Malformed { detail } => .Malformed { detail: client_error_text(detail, secrets, streaming) }
     }
 }
 
-priv fn redact_client_error(move err: http.ClientError, secrets: [str], omit_url: bool = false) -> http.ClientError {
+priv fn redact_client_error(move err: http.ClientError, secrets: [str], streaming: bool = false) -> http.ClientError {
     match move err {
         .Request { method, url, kind } => .Request {
             method,
-            url: if omit_url { "" } else { redact_text(url, secrets) },
-            kind: redact_request_error(move kind, secrets),
+            url: if streaming { "" } else { redact_text(url, secrets) },
+            kind: redact_request_error(move kind, secrets, streaming),
         }
         .Response { method, url, status, headers, body, kind } => .Response {
             method,
-            url: if omit_url { "" } else { redact_text(url, secrets) },
+            url: if streaming { "" } else { redact_text(url, secrets) },
             status,
-            headers,
-            body,
-            kind: redact_response_error(kind, secrets),
+            headers: if streaming { http.ClientHeaders.new() } else { headers },
+            body: if streaming { [] } else { body },
+            kind: redact_response_error(kind, secrets, streaming),
         }
     }
 }
@@ -545,5 +554,16 @@ pub layer Authorized(config: AuthorizedConfig): http.Client needs { http.Client,
         authz_execute_all(config, reqs, max_in_flight)
     }
 
-    ..
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        match try http.Client.read_body(mut handle, max_bytes) {
+            .Ok(chunk) => move chunk
+            .Err(e) => fail redact_client_error(move e, [], true)
+        }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        if (try http.Client.close_body(move handle)) is .Err(e) {
+            fail redact_client_error(move e, [], true)
+        }
+    }
 }

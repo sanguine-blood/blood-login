@@ -125,7 +125,7 @@ test "device rejects control-only user_code, Origin.parse rejects fragments, and
         }
     }
 
-    // 4. Max-interval device response + slow_down saturates instead of trapping on overflow.
+    // 4. A maximum interval saturates without trapping or starting a premature poll.
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
         with_scripted_server([
             json_reply(200u16, "{\"device_code\":\"dc-max\",\"user_code\":\"MAX1\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":1,\"interval\":9223372036854775807}"),
@@ -136,9 +136,11 @@ test "device rejects control-only user_code, Origin.parse rejects fragments, and
             defer std.sync.Shared.release_mutex(move log)
             let res = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
                 std.sys.Clock.Test.reset()
-                try device(prov)
+                let result = try device(prov)
+                assert std.sys.Clock.TestControl.reading() == 0u64
+                result
             }
-            assert res == .Err(.Expired)
+            assert res == .Err(.Expired) && srv.request_count() == 1u64
         }?
     }
 }

@@ -11,7 +11,7 @@ priv fn callback_wait(
     require_iss: bool = false,
     secrets: Vec<str> = [],
 ) -> Secret needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Error } {
-    match callback_wait_outcome(l, expected_state, expected_issuer, app_name, timeout_ms, external_wake, require_iss, secrets) {
+    match callback_wait_outcome(l, expected_state, expected_issuer, app_name, callback_deadline(timeout_ms), external_wake, require_iss, secrets) {
         .Remote { result } => result?
         .WakeClosed => fail Error.Cancelled
         .LocalError { error } => fail error

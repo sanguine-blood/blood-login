@@ -23,13 +23,6 @@ priv fn token_will_do(tok: Token, goal: RefreshGoal, now: std.time.Timestamp) ->
     }
 }
 
-priv fn is_login_needed_code(provider: Provider, code: str) -> bool {
-    for c in provider.login_needed {
-        if c == code { return true }
-    }
-    false
-}
-
 priv fn login_needed_reason(code: str, description: str) -> str {
     if description.is_empty() { code.clone() } else { "${code}: ${description}" }
 }
@@ -66,7 +59,7 @@ priv fn handle_failed_refresh_atomic(
     move ce: ClassifiedError,
 ) -> FlightResult needs { Store, std.tasks.Tasks } {
     let login_reason = match ce.error {
-        .OAuth { code, description, .. } if is_login_needed_code(provider, ce.raw_code) =>
+        .OAuth { code, description, .. } if provider.login_needed.contains(ce.raw_code) =>
             login_needed_reason(code, description)
         _ => ""
     }
@@ -156,12 +149,12 @@ priv fn execute_and_save_refresh(
     rt: Secret,
     timeout_ms: u64,
 ) -> LeadOutcome needs { Store, http.Client, std.sys.Clock, std.tasks.Tasks } {
-    let refreshed_res = try refresh_token_request_classified(provider, rt, replaced_tok.access, timeout_ms)
+    let refreshed_res = try refresh_token_request_classified(provider, rt, replaced_tok, timeout_ms)
     let refreshed = match move refreshed_res {
         .Ok(tok) => move tok
         .Err(ce) => return LeadOutcome { flight: handle_failed_refresh_atomic(provider, account, replaced_tok, rt, move ce) }
     }
-    // Preserve the previous refresh token and granted scopes when the server omits them.
+    // Preserve the previous refresh token when the server omits it.
     let returned_id = refreshed.id.clone()
     let rotated_refresh = match refreshed.refresh {
         .Some(ref_rt) => !ref_rt.is_empty() && ref_rt != rt
@@ -172,7 +165,6 @@ priv fn execute_and_save_refresh(
             .Some(new_rt) => .Some(new_rt)
             .None => .Some(rt.clone())
         },
-        scopes: if refreshed.scopes.is_empty() { replaced_tok.scopes.clone() } else { refreshed.scopes.clone() },
         id: .None,
         ..refreshed
     }
@@ -251,6 +243,11 @@ priv fn peer_commit_matches(commit: RefreshCommit, epoch_before: Option<u64>, cu
     }
 }
 
+priv fn preflight_failure(move err: Error) -> LeadOutcome {
+    let cancelled_before_send = err is .Cancelled && std.tasks.scope_cancelled()
+    LeadOutcome { flight: FlightResult { outcome: .Err(err), cancelled_before_send } }
+}
+
 /// Executes a single-flight refresh as the elected leader.
 /// Lock order: per-account refresh lock -> store file lock (only inside `check_writable` and post-network CAS/dead-marking, never during HTTP) -> `RefreshHub` mutex.
 priv fn lead_refresh(
@@ -262,21 +259,21 @@ priv fn lead_refresh(
 ) -> LeadOutcome needs { Store, http.Client, std.sys.Clock, std.tasks.Tasks } {
     let lock_handle = match try Store.lock_refresh(account) {
         .Ok(h) => h
-        .Err(e) => return LeadOutcome { flight: FlightResult { outcome: .Err(e) } }
+        .Err(e) => return preflight_failure(move e)
     }
     defer Store.unlock_refresh(lock_handle)
 
     // Re-check store under the per-account refresh lock in case another process already refreshed it.
     let cur = match try load_account_or_fail(provider, account) {
         .Ok(t) => move t
-        .Err(e) => return LeadOutcome { flight: FlightResult { outcome: .Err(e) } }
+        .Err(e) => return preflight_failure(move e)
     }
     if token_will_do(cur, goal, std.sys.Clock.wall()) {
         return LeadOutcome { flight: FlightResult { outcome: .Ok(cur) } }
     }
     let commit = match try Store.read_refresh_commit(account) {
         .Ok(c) => move c
-        .Err(e) => return LeadOutcome { flight: FlightResult { outcome: .Err(e) } }
+        .Err(e) => return preflight_failure(move e)
     }
     if peer_commit_matches(commit, epoch_before, cur, goal) {
         return LeadOutcome {
@@ -299,10 +296,10 @@ priv fn lead_refresh(
     }
     // Verify store writability before sending the refresh token so a rotated token is never lost.
     if (try Store.check_writable()) is .Err(e) {
-        return LeadOutcome { flight: FlightResult { outcome: .Err(e) } }
+        return preflight_failure(move e)
     }
     if std.tasks.scope_cancelled() {
-        return LeadOutcome { flight: FlightResult { outcome: .Err(Error.Cancelled) } }
+        return preflight_failure(Error.Cancelled)
     }
 
     // Shield the HTTP refresh and bounded store commit from caller cancellation so a rotated refresh token is always saved on disk; `defer` masks parent cancellation so the inner `scope` runs uncancelled.
@@ -323,7 +320,12 @@ priv fn accept_flight_result(
 ) -> Option<Token> needs { std.sys.Clock } fails { Error } {
     match move received.outcome {
         .Ok(tok) => {
-            if token_will_do(tok, goal, std.sys.Clock.wall()) {
+            let now = std.sys.Clock.wall()
+            if received.refreshed_access_hash is .Some(_) && tok.expires is .Some(exp) && exp <= now {
+                // Keep the stored rotation, but never issue an expired credential or spin on another short grant.
+                fail Error.TimedOut { detail: "refreshed access token expired before delivery" }
+            }
+            if token_will_do(tok, goal, now) {
                 return .Some(tok.clone())
             }
             // Accept a freshly committed refresh once: for Proactive (even if server returned a short <=60s token) or for Refused when the leader genuinely refreshed that exact refused access token or committed a different access token.
@@ -336,7 +338,6 @@ priv fn accept_flight_result(
             }
             .None
         }
-        .Err(.Cancelled) => .None
         .Err(err) => fail err
     }
 }
@@ -353,6 +354,7 @@ priv fn follower_wait_result(
         }
     }
     if std.tasks.scope_cancelled() { fail Error.Cancelled }
+    if received.cancelled_before_send { return .None }
     accept_flight_result(move received, goal)?
 }
 

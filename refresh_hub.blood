@@ -70,6 +70,8 @@ priv fn is_sha256_hex_64(s: str) -> bool {
 /// `refreshed_access_hash` is `.Some(sha256(old_access))` when this leader committed a fresh network refresh via CAS or observed a matching cross-process peer commit via `peer_commit_matches` (and `.None` when returning an already-usable or concurrently saved token).
 priv struct FlightResult {
     priv outcome: Result<Token, Error>
+    // Only followers may retry a leader's cancellation, and only before the refresh POST.
+    priv cancelled_before_send: bool = false
     priv refreshed_access_hash: Option<str> = .None
 }
 

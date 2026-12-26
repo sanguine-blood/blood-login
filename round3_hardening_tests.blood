@@ -328,12 +328,14 @@ test "CoordinatedStore executes mark_dead_if_unchanged atomically via update and
 test "duplicate error/code keys, FileStore write validation, Origin/AuthorizedConfig Show, non-ASCII redirect path, and cancelled locked logout" {
     let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
 
-    // 1. Duplicate JSON `error` and `code` keys never let a leading null/empty suppress a later error.
+    // 1. Duplicate JSON `error` and `code` keys never let a leading null, empty or benign value suppress a later error.
     for bad_dup in [
         "{\"error\":null,\"error\":\"invalid_grant\",\"access_token\":\"tok\"}",
         "{\"error\":\"invalid_grant\",\"error\":null,\"access_token\":\"tok\"}",
         "{\"code\":null,\"code\":\"invalid_grant\",\"access_token\":\"tok\"}",
         "{\"code\":\"\",\"code\":\"invalid_grant\",\"access_token\":\"tok\"}",
+        "{\"code\":\"ok\",\"code\":\"invalid_grant\",\"access_token\":\"tok\"}",
+        "{\"code\":\"invalid\\u0000_grant\",\"access_token\":\"tok\"}",
     ] {
         assert (try parse_token_response(200u16, bad_dup, now, [])) is .Err(.OAuth { code: "invalid_grant", .. })
     }

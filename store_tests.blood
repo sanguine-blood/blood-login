@@ -273,3 +273,22 @@ test "FileStore leaves the prior record whole if a crash leaves a partial temp f
         }
     }
 }
+
+test "FileStore rejects a rewrite exceeding its read limit and leaves the old file intact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-review-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("accounts.json")?
+        let pad = std.text.repeat("A", 16_777_000u64)
+        let original = "{\"login\":1,\"pad\":\"$pad\",\"accounts\":{\"a\":{\"access_token\":\"old\"}}}"
+        std.sys.write_text(sp, original)?
+        provide { FileStore(sp) } {
+            assert Store.load("a")? is .Some(_)
+            let saved = try Store.save("b", Token { access: Secret.new(std.text.repeat("B", 256u64)) })
+            let loaded = try Store.load("a")
+            assert saved is .Err(.Store { path, .. }) && path == sp
+            assert loaded is .Ok(.Some(t)) && t.access.reveal() == "old"
+            assert std.sys.Fs.read_text(sp)? == original
+        }
+    }
+}

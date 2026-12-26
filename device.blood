@@ -81,16 +81,16 @@ priv fn parse_device_auth_response(
     let vs = values.view_of()
     let all_secrets = collect_all_response_secrets(ks, vs, secrets)
     defer wipe_str_vec(mut all_secrets)
-    let has_dc = json_obj_str(ks, vs, "device_code") is .Some(dc) && !dc.is_empty()
-    if parse_oauth_error_from_obj(status, ks, vs, !has_dc, all_secrets.view_of()) is .Some(ce) {
+    let device_code_str = json_obj_str(ks, vs, "device_code") ?? ""
+    defer std.text.zeroize(mut device_code_str)
+    if parse_oauth_error_from_obj(status, ks, vs, all_secrets.view_of(), { _code => device_code_str.is_empty() }) is .Some(ce) {
         fail ce.error
     }
     if status < 200u16 || status >= 300u16 {
         fail Error.Http { detail: "device endpoint returned HTTP $status" }
     }
-    let device_code_str = match json_obj_str(ks, vs, "device_code") {
-        .Some(dc) if !dc.is_empty() => dc
-        _ => fail Error.Protocol { detail: "device authorization response missing device_code" }
+    if device_code_str.is_empty() {
+        fail Error.Protocol { detail: "device authorization response missing device_code" }
     }
     let user_code = match json_obj_str(ks, vs, "user_code") {
         .Some(uc) => {
@@ -147,7 +147,7 @@ priv enum DevicePollStep {
     Done { token: Token },
     Pending,
     SlowDown,
-    Backoff,
+    Backoff { timed_out: bool },
 }
 
 priv fn classify_device_poll_error(status: u16, move ce: ClassifiedError) -> DevicePollStep fails { Error } {
@@ -159,12 +159,10 @@ priv fn classify_device_poll_error(status: u16, move ce: ClassifiedError) -> Dev
             if ce.raw_code == "slow_down" { return .SlowDown }
             if ce.raw_code == "access_denied" { fail Error.Denied { code, description } }
             if ce.raw_code == "expired_token" { fail Error.Expired }
-            if status == 428u16 { return .Pending }
-            if ce.raw_code == "temporarily_unavailable" { return .Backoff }
             fail Error.OAuth { code, description, status }
         }
-        _ if status == 428u16 => .Pending
-        .Http { .. } if status == 502u16 || status == 503u16 || status == 504u16 => .Backoff
+        .Http { .. } if status == 428u16 => .Pending
+        .Http { .. } if status == 502u16 || status == 503u16 || status == 504u16 => .Backoff { timed_out: false }
         other => fail other
     }
 }
@@ -185,11 +183,11 @@ priv fn device_poll_once(
     defer wipe_pairs(mut poll_pairs)
     push_provider_token_params(mut poll_pairs, provider)
     match try post_form_raw(provider.token_url, provider, poll_pairs.view_of(), timeout_ms, "token endpoint", poll_secrets.view_of()) {
-        .Ok((status, body)) => match try parse_token_response_raw(status, body, std.sys.Clock.wall(), poll_secrets.view_of()) {
+        .Ok((status, body)) => match try parse_token_reply(provider, poll_pairs.view_of(), provider.scopes, status, body, std.sys.Clock.wall(), poll_secrets.view_of()) {
             .Ok(token) => .Done { token }
             .Err(ce) => classify_device_poll_error(status, move ce)?
         }
-        .Err(pe) if pe.transient => .Backoff
+        .Err(pe) if pe.transient => .Backoff { timed_out: pe.err is .TimedOut { .. } }
         .Err(pe) => fail pe.err
     }
 }
@@ -255,14 +253,22 @@ pub fn device(
         let wait_secs = if backoff_secs > 0u64 { backoff_secs } else { interval_secs }
         let wait_ns = std.u64.saturating_mul(wait_secs, 1_000_000_000u64)
         let remaining_ns = deadline_ns - now_ns
-        // Clamp the final sleep to `remaining_ns` so live-clock HTTP latency and non-divisor `expires_in` still perform a final check at the deadline.
-        let sleep_ns = std.num.min<u64>(wait_ns, remaining_ns)
-        device_sleep(sleep_ns)?
+        // Expiry can end a wait, but cannot shorten the server's minimum interval between polls.
+        if wait_ns > remaining_ns { fail Error.Expired }
+        device_sleep(wait_ns)?
+        if std.sys.Clock.now() > deadline_ns { fail Error.Expired }
         match device_poll_once(provider, auth.device_code, options.token_timeout_ms)? {
             .Done { token } => return token
             .Pending => { backoff_secs = 0u64 }
             .SlowDown => { interval_secs = std.u64.saturating_add(interval_secs, 5u64); backoff_secs = 0u64 }
-            .Backoff => { backoff_secs = next_device_backoff(backoff_secs, interval_secs, max_backoff) }
+            .Backoff { timed_out } => {
+                // RFC 8628 requires a lower polling frequency after every timeout, including the first.
+                let previous = if timed_out { wait_secs } else { backoff_secs }
+                backoff_secs = next_device_backoff(previous, interval_secs, max_backoff)
+                if timed_out && backoff_secs <= wait_secs {
+                    fail Error.TimedOut { detail: "device polling reached its timeout backoff limit" }
+                }
+            }
         }
     }
 }

@@ -351,19 +351,22 @@ priv fn cb_poll_loop(
     }
 }
 
+priv fn callback_deadline(timeout_ms: u64) -> u64 {
+    let wait_ms = if timeout_ms > 0u64 { timeout_ms } else { 300_000u64 }
+    std.u64.saturating_add(std.sync.wait_clock_ns(), std.u64.saturating_mul(wait_ms, 1_000_000u64))
+}
+
 /// Waits for a valid callback on `l` or an external wake on `external_wake`, distinguishing remote outcomes from local listener failures so local errors never seal an `Attempt`.
 priv fn callback_wait_outcome(
     l: CallbackListener,
     expected_state: str,
     expected_issuer: str,
     app_name: str,
-    timeout_ms: u64,
+    deadline_ns: u64,
     external_wake: std.sync.Channel<Result<Secret, Error>>,
     require_iss: bool = false,
     secrets: Vec<str> = [],
 ) -> CallbackWaitOutcome needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
-    let wait_ms = if timeout_ms > 0u64 { timeout_ms } else { 300_000u64 }
-    let deadline_ns = std.u64.saturating_add(std.sync.wait_clock_ns(), std.u64.saturating_mul(wait_ms, 1_000_000u64))
     let done_ch = std.sync.Channel.unbounded<Result<Secret, Error>>()
     defer std.sync.Channel.release(move done_ch)
     let expect = CallbackExpect {

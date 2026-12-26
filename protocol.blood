@@ -132,6 +132,28 @@ priv fn validate_server_url(url: str, field: str, allow_fragment: bool, allow_lo
     }
 }
 
+priv fn validate_endpoint(url: str, field: str, reserved: |str| -> bool) fails { Error } {
+    let _ = validate_url(url, field)?
+    let .Ok(query) = try url.split_once("?") else { return }
+    for part in query.after.split("&") {
+        let key = match try part.split_once("=") {
+            .Ok(pair) => pair.before.clone()
+            .Err(_) => part.clone()
+        }
+        let name = ""
+        std.enc.push_percent_decode_form_lossy(mut name, key)
+        if reserved(name) {
+            fail Error.InvalidConfig { detail: "$field query contains a reserved parameter" }
+        }
+    }
+}
+
+priv fn validate_revoke_url(url: str) fails { Error } {
+    validate_endpoint(url, "revoke_url", { name =>
+        name == "token" || name == "token_type_hint" || name == "client_id" || name == "client_secret"
+    })?
+}
+
 priv fn validate_provider_urls(provider: Provider) fails { Error } {
     if provider.client_id.is_empty() {
         fail Error.InvalidConfig { detail: "client_id must not be empty" }
@@ -140,15 +162,15 @@ priv fn validate_provider_urls(provider: Provider) fails { Error } {
         fail Error.InvalidConfig { detail: "require_iss requires a non-empty issuer" }
     }
     validate_provider_token_params(provider)?
-    let _ = validate_url(provider.token_url, "token_url")?
+    validate_endpoint(provider.token_url, "token_url", { name => name == "scope" || is_reserved_token_param(name) })?
     if !provider.authorize_url.is_empty() {
-        let _ = validate_url(provider.authorize_url, "authorize_url")?
+        validate_endpoint(provider.authorize_url, "authorize_url", { name => is_reserved_authorize_param(name) })?
     }
     if !provider.device_url.is_empty() {
-        let _ = validate_url(provider.device_url, "device_url")?
+        validate_endpoint(provider.device_url, "device_url", { name => name == "scope" || name == "client_id" || name == "client_secret" })?
     }
     if !provider.revoke_url.is_empty() {
-        let _ = validate_url(provider.revoke_url, "revoke_url")?
+        validate_revoke_url(provider.revoke_url)?
     }
     if !provider.issuer.is_empty() {
         let _ = validate_url(provider.issuer, "issuer")?
@@ -177,15 +199,21 @@ priv fn is_reserved_token_param(name: str) -> bool {
 }
 
 priv fn validate_provider_token_params(provider: Provider) fails { Error } {
+    let scope_count = 0u64
     for p in provider.token_params {
+        if p.0 == "scope" { scope_count += 1u64 }
         if is_reserved_token_param(p.0) {
             fail Error.InvalidConfig { detail: "token_params must not override reserved parameter '${sanitize_text(p.0)}'" }
         }
     }
     for p in provider.secret_token_params {
+        if p.0 == "scope" { scope_count += 1u64 }
         if is_reserved_token_param(p.0) {
             fail Error.InvalidConfig { detail: "secret_token_params must not override reserved parameter '${sanitize_text(p.0)}'" }
         }
+    }
+    if scope_count > 1u64 {
+        fail Error.InvalidConfig { detail: "supply scope only once across token_params and secret_token_params" }
     }
 }
 
@@ -480,10 +508,8 @@ priv fn post_token_pairs_classified(
     mut pairs: Vec<(str, str)>,
     timeout_ms: u64,
     extra_secrets: [str],
+    prior_scopes: Vec<str>,
 ) -> Token needs { http.Client, std.sys.Clock } fails { ClassifiedError } {
-    if (try validate_provider_token_params(provider)) is .Err(error) {
-        fail ClassifiedError { raw_code: "", error }
-    }
     let secrets = collect_provider_secrets(provider, extra_secrets)
     defer wipe_str_vec(mut secrets)
     push_provider_token_params(mut pairs, provider)
@@ -499,19 +525,7 @@ priv fn post_token_pairs_classified(
         .Err(error) => fail ClassifiedError { raw_code: "", error }
     }
     let now = std.sys.Clock.wall()
-    parse_token_response_raw(status, body, now, secrets.view_of())?
-}
-
-priv fn post_token_pairs(
-    provider: Provider,
-    mut pairs: Vec<(str, str)>,
-    timeout_ms: u64,
-    extra_secrets: [str],
-) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
-    match try post_token_pairs_classified(provider, mut pairs, timeout_ms, extra_secrets) {
-        .Ok(tok) => tok
-        .Err(ce) => fail ce.error
-    }
+    parse_token_reply(provider, pairs.view_of(), prior_scopes, status, body, now, secrets.view_of())?
 }
 
 priv fn exchange_code(
@@ -535,13 +549,16 @@ priv fn exchange_code(
     defer wipe_pairs(mut pairs)
     let extras: Vec<str> = [code_str.clone(), ver_str.clone()]
     defer wipe_str_vec(mut extras)
-    post_token_pairs(provider, mut pairs, timeout_ms, extras.view_of())?
+    match try post_token_pairs_classified(provider, mut pairs, timeout_ms, extras.view_of(), provider.scopes) {
+        .Ok(tok) => tok
+        .Err(ce) => fail ce.error
+    }
 }
 
 priv fn refresh_token_request_classified(
     provider: Provider,
     refresh_token: Secret,
-    replaced_access: Secret,
+    replaced: Token,
     timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS,
 ) -> Token needs { http.Client, std.sys.Clock } fails { ClassifiedError } {
     if (try validate_provider_urls(provider)) is .Err(error) {
@@ -549,7 +566,7 @@ priv fn refresh_token_request_classified(
     }
     let rt_str = refresh_token.reveal()
     defer std.text.zeroize(mut rt_str)
-    let acc_str = replaced_access.reveal()
+    let acc_str = replaced.access.reveal()
     defer std.text.zeroize(mut acc_str)
     let pairs: Vec<(str, str)> = [
         ("grant_type", "refresh_token"),
@@ -558,5 +575,5 @@ priv fn refresh_token_request_classified(
     defer wipe_pairs(mut pairs)
     let extras: Vec<str> = [rt_str.clone(), acc_str.clone()]
     defer wipe_str_vec(mut extras)
-    post_token_pairs_classified(provider, mut pairs, timeout_ms, extras.view_of())?
+    post_token_pairs_classified(provider, mut pairs, timeout_ms, extras.view_of(), replaced.scopes)?
 }

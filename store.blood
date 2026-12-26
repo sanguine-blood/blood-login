@@ -277,8 +277,10 @@ priv fn encode_store_doc(doc: StoreDoc) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+priv const MAX_STORE_BYTES: u64 = 16_777_216u64
+
 priv fn read_store_doc(resolved: str, display_path: str) -> StoreDoc needs { std.sys.Fs } fails { Error } {
-    let raw_res = try std.sys.Fs.read_regular_bounded(resolved, 16_777_216u64)
+    let raw_res = try std.sys.Fs.read_regular_bounded(resolved, MAX_STORE_BYTES)
     let raw_bytes = match move raw_res {
         .Ok(b) => move b
         .Err(e) => {
@@ -348,6 +350,9 @@ priv fn enforce_mode_0600(resolved: str, display_path: str) needs { std.sys.Fs }
 priv fn write_store_doc_0600(resolved: str, display_path: str, doc: StoreDoc) needs { std.sys.Fs } fails { Error } {
     let bytes = encode_store_doc(doc)
     defer std.crypto.Wipe.wipe_in_place(mut bytes)
+    if bytes.len() > MAX_STORE_BYTES {
+        fail Error.Store { path: display_path.clone(), detail: "encoded token store exceeds the 16 MiB read limit" }
+    }
     // `Fs.write` stages at 0600 then copies an existing file's mode; tighten any loose group/other bits (`0o077`) before writing so the staged file never inherits them, and defer owner-only mode normalization (such as `0400 -> 0600`) until after a successful write so a failed write in a read-only directory never mutates a `0400` file's mode.
     if (try std.sys.Fs.lstat(resolved)) is .Ok(st) && st.kind == .File && (st.mode & 0o077u16) != 0u16 {
         enforce_mode_0600(resolved, display_path)?

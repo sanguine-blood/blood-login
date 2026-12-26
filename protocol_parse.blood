@@ -169,8 +169,8 @@ priv fn parse_oauth_error_from_obj(
     status: u16,
     keys: [str],
     values: [std.json.Value],
-    allow_top_code_on_2xx: bool,
     secrets: [str],
+    code_is_error: |str| -> bool,
 ) -> Option<ClassifiedError> {
     let top_desc = json_obj_first_nonempty_str(keys, values, "error_description")
         ?? json_obj_first_nonempty_str(keys, values, "message")
@@ -179,9 +179,13 @@ priv fn parse_oauth_error_from_obj(
     if json_obj_first_non_null(keys, values, "error") is .Some(err_val) {
         return .Some(parse_error_member(status, err_val, keys, values, top_desc, secrets))
     }
-    let allow_top_code = status < 200u16 || status >= 300u16 || allow_top_code_on_2xx
-    if allow_top_code && json_obj_first_nonempty_str(keys, values, "code") is .Some(raw_code) {
-        return .Some(make_classified_oauth_error(status, raw_code, top_desc, secrets))
+    // A benign extension must not hide a later error under a duplicate code key.
+    for i in 0u64..std.num.min<u64>(keys.len(), values.len()) {
+        if keys[i] == "code" && values[i] is .Str { value } && !value.is_empty()
+            && (status < 200u16 || status >= 300u16 || code_is_error(value))
+        {
+            return .Some(make_classified_oauth_error(status, value, top_desc, secrets))
+        }
     }
     .None
 }
@@ -203,18 +207,18 @@ priv fn parse_bearer_token_type(ks: [str], vs: [std.json.Value]) -> str fails { 
     }
 }
 
-priv fn parse_token_scopes(ks: [str], vs: [std.json.Value], secrets: [str]) -> Vec<str> fails { Error } {
+priv fn parse_token_scopes(ks: [str], vs: [std.json.Value], secrets: [str], requested_scope: str) -> Vec<str> fails { Error } {
     let scopes: Vec<str> = []
-    match json_obj_get(ks, vs, "scope") {
-        .None => ()
-        .Some(.Str { value }) => {
-            // Redact the full scope string before splitting so secrets containing ASCII spaces cannot evade redaction.
-            let redacted = redact_text(value, secrets)
-            for part in redacted.split(" ") {
-                if !part.is_empty() { scopes.push(part.clone()) }
-            }
-        }
+    let raw_scope = match json_obj_get(ks, vs, "scope") {
+        .None => requested_scope.clone()
+        .Some(.Str { value }) => value
         _ => fail Error.Protocol { detail: "token response scope must be a string" }
+    }
+    defer std.text.zeroize(mut raw_scope)
+    // Redact before splitting so secrets containing ASCII spaces cannot evade redaction.
+    let redacted = redact_text(raw_scope, secrets)
+    for part in redacted.split(" ") {
+        if !part.is_empty() { scopes.push(part.clone()) }
     }
     scopes
 }
@@ -280,10 +284,11 @@ priv fn parse_token_fields(
     vs: [std.json.Value],
     now: std.time.Timestamp,
     secrets: [str],
+    requested_scope: str,
+    access_str: str,
 ) -> Token fails { Error } {
-    let access_str = match json_obj_str(ks, vs, "access_token") {
-        .Some(a) if !a.is_empty() => a
-        _ => fail Error.Protocol { detail: "token response missing access_token" }
+    if access_str.is_empty() {
+        fail Error.Protocol { detail: "token response missing access_token" }
     }
     if !is_valid_bearer_value(access_str) {
         fail Error.Protocol { detail: "token response contains invalid characters in access_token" }
@@ -293,8 +298,36 @@ priv fn parse_token_fields(
         refresh: optional_secret_field_strict(ks, vs, "refresh_token")?,
         id: optional_secret_field_strict(ks, vs, "id_token")?,
         kind: parse_bearer_token_type(ks, vs)?,
-        scopes: parse_token_scopes(ks, vs, secrets)?,
+        scopes: parse_token_scopes(ks, vs, secrets, requested_scope)?,
         expires: parse_token_expiry(ks, vs, now),
+    }
+}
+
+priv fn parse_token_reply(
+    provider: Provider,
+    pairs: [(str, str)],
+    prior_scopes: Vec<str>,
+    status: u16,
+    body: str,
+    now: std.time.Timestamp,
+    secrets: [str],
+) -> Token fails { ClassifiedError } {
+    // An explicit token-request scope can narrow the grant. Otherwise a refresh retains its previous scopes.
+    for pair in pairs {
+        if pair.0 == "scope" {
+            return parse_token_response_raw(status, body, now, secrets, pair.1, provider.login_needed)?
+        }
+    }
+    parse_token_response_raw(status, body, now, secrets, std.text.join(prior_scopes, " "), provider.login_needed)?
+}
+
+priv fn known_token_error(code: str, login_needed: Vec<str>) -> bool {
+    match code {
+        "invalid_request" | "invalid_client" | "invalid_grant" | "unauthorized_client"
+        | "unsupported_grant_type" | "invalid_scope" | "invalid_target" | "invalid_resource"
+        | "authorization_pending" | "slow_down" | "access_denied" | "expired_token"
+        | "temporarily_unavailable" | "server_error" => true
+        _ => login_needed.contains(code)
     }
 }
 
@@ -303,6 +336,8 @@ priv fn parse_token_response_raw(
     body: str,
     now: std.time.Timestamp,
     secrets: [str],
+    requested_scope: str = "",
+    login_needed: Vec<str> = [],
 ) -> Token fails { ClassifiedError } {
     if status >= 300u16 && status < 400u16 {
         fail ClassifiedError { raw_code: "", error: Error.Http { detail: "token endpoint redirect refused (HTTP $status)" } }
@@ -318,13 +353,18 @@ priv fn parse_token_response_raw(
     let vs = values.view_of()
     let all_secrets = collect_all_response_secrets(ks, vs, secrets)
     defer wipe_str_vec(mut all_secrets)
-    if parse_oauth_error_from_obj(status, ks, vs, true, all_secrets.view_of()) is .Some(ce) {
+    // A top-level code can be a vendor extension on success. Explicit errors and recognized error codes still take precedence.
+    let access_str = json_obj_str(ks, vs, "access_token") ?? ""
+    defer std.text.zeroize(mut access_str)
+    if parse_oauth_error_from_obj(status, ks, vs, all_secrets.view_of(), { code =>
+        access_str.is_empty() || known_token_error(sanitize_text(code), login_needed)
+    }) is .Some(ce) {
         fail ce
     }
     if status < 200u16 || status >= 300u16 {
         fail ClassifiedError { raw_code: "", error: Error.Http { detail: "token endpoint returned HTTP $status" } }
     }
-    match try parse_token_fields(ks, vs, now, all_secrets.view_of()) {
+    match try parse_token_fields(ks, vs, now, all_secrets.view_of(), requested_scope, access_str) {
         .Ok(tok) => tok
         .Err(error) => fail ClassifiedError { raw_code: "", error }
     }

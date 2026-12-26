@@ -31,6 +31,7 @@ test "device flow handles pending, slow_down, connection failure backoff, and su
                 assert tok.access.reveal() == "dev-acc-secret"
                 assert tok.refresh == .Some(Secret.new("dev-ref-secret"))
                 assert tok.id == .Some(Secret.new("dev-id-secret"))
+                assert tok.scopes == ["read"]
                 // 5s + 5s + 10s (after slow_down) + 10s (backoff >= interval) = 30s virtual time!
                 assert std.sys.Clock.TestControl.reading() >= 30_000_000_000u64
             }
@@ -113,5 +114,72 @@ test "device flow supports Google verification_url and HTTP 428 pending, and end
             assert res == .Err(.Expired)
             assert srv.request_count() == 3u64
         }?
+    }
+}
+
+test "device poll stops on explicit 428 errors and protects confidential token parameters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"dev-one\",\"user_code\":\"D-1\",\"verification_uri\":\"https://id.example/approve\",\"expires_in\":60}"),
+            json_reply(428u16, "{\"error\":\"invalid_client\",\"error_description\":\"bad assertion/123 and assertion%2F123\"}"),
+            json_reply(200u16, "{\"access_token\":\"unexpected\"}"),
+        ]) { srv =>
+            let prov = Provider {
+                token_url: srv.url("/token"),
+                device_url: srv.url("/device"),
+                client_id: "cli",
+                secret_token_params: [("client_assertion", Secret.new("assertion/123"))],
+            }
+            let res = provide { std.sys.Clock.Test, SlowTestClockPrompt(0i64) } {
+                std.sys.Clock.Test.reset()
+                try device(prov)
+            }
+            assert res is .Err(.OAuth { code: "invalid_client", status: 428u16, description }) && description == "bad <secret> and <secret>"
+            let reqs = srv.requests()
+            assert reqs.len() == 2u64
+            assert reqs[0].form_param("client_assertion") is .None
+            assert reqs[1].form_param("client_assertion") == .Some("assertion/123")
+        }?
+    }
+}
+
+test "device poll doubles the first connection timeout and never shortens slow_down at expiry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for timeout in [true, false] {
+            provide { http.Client.Stub(http.ClientStubConfig {}) } {
+                let prov = Provider { token_url: "https://id.example/token", device_url: "https://id.example/device", client_id: "cli" }
+                http.ClientStubCtrl.on_post("/device", 200u16, "{\"device_code\":\"dev-one\",\"user_code\":\"D-1\",\"verification_uri\":\"https://id.example/approve\",\"expires_in\":14,\"interval\":5}")
+                if timeout {
+                    http.ClientStubCtrl.on_error(.Post, .Exact { path: "/token" }, .Timeout { phase: .Connect })
+                } else {
+                    http.ClientStubCtrl.on_post("/token", 400u16, "{\"error\":\"slow_down\"}")
+                }
+                let res = provide { std.sys.Clock.Test, SlowTestClockPrompt(0i64) } {
+                    std.sys.Clock.Test.reset()
+                    try device(prov)
+                }
+                assert res == .Err(.Expired)
+                assert http.ClientStubCtrl.request_count() == 2u64
+            }
+        }
+    }
+}
+
+test "device poll stops on other OAuth errors and when timeout backoff cannot increase" {
+    let explicit = ClassifiedError {
+        raw_code: "temporarily_unavailable",
+        error: .OAuth { code: "temporarily_unavailable", description: "", status: 503u16 },
+    }
+    assert (try classify_device_poll_error(503u16, move explicit)) is .Err(.OAuth { code: "temporarily_unavailable", .. })
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}) } {
+        let prov = Provider { token_url: "https://id.example/token", device_url: "https://id.example/device", client_id: "cli" }
+        http.ClientStubCtrl.on_post("/device", 200u16, "{\"device_code\":\"dev-one\",\"user_code\":\"D-1\",\"verification_uri\":\"https://id.example/approve\",\"expires_in\":60}")
+        http.ClientStubCtrl.on_error(.Post, .Exact { path: "/token" }, .Timeout { phase: .Connect })
+        let res = provide { std.sys.Clock.Test, SlowTestClockPrompt(0i64) } {
+            std.sys.Clock.Test.reset()
+            try device(prov, DeviceOptions { max_backoff_secs: 10u64 })
+        }
+        assert res is .Err(.TimedOut { .. })
+        assert http.ClientStubCtrl.request_count() == 3u64
     }
 }

@@ -235,6 +235,8 @@ test "Store.check_writable fires with existing refresh lock without mutating 040
                 chmod_path(dir, "500")
                 defer chmod_path(sp, "600")
                 defer chmod_path(dir, "700")
+                // If this user can bypass the directory mode, block the writability probe with a directory instead.
+                let _ = try std.sys.Fs.create_dir_mode("${sp}.probe.lock", 0o700u32)
                 let res = try token(prov, "ro2")
                 assert res is .Err(.Store { path, .. }) && path == sp
                 assert srv.request_count() == 1u64

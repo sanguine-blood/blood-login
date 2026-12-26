@@ -193,7 +193,7 @@ test "proactive followers accept short-lived refresh once, and renew follower ne
 
 test "device flow polls on live clock and non-divisor deadlines, fails immediately on oversized body, and rejects Bidi in URLs" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
-        // 1. Non-divisor expires_in=12, interval=5 polls at t=5, t=10, and t=12 before expiring.
+        // 1. Non-divisor expires_in=12, interval=5 allows polls at t=5 and t=10. A third poll would be too early.
         with_scripted_server([
             json_reply(200u16, "{\"device_code\":\"dc1\",\"user_code\":\"U1\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":12,\"interval\":5}"),
             json_reply(400u16, "{\"error\":\"authorization_pending\"}"),
@@ -203,16 +203,16 @@ test "device flow polls on live clock and non-divisor deadlines, fails immediate
             let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
             let log = std.sync.Shared.new_mutex(PromptLog {})
             defer std.sync.Shared.release_mutex(move log)
-            let tok = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+            let res = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
                 std.sys.Clock.Test.reset()
-                device(prov)?
+                try device(prov)
             }
-            assert tok.access.reveal() == "on-t12" && srv.request_count() == 4u64
+            assert res == .Err(.Expired) && srv.request_count() == 3u64
         }?
 
-        // 2. Live clock with expires_in=2, interval=1 performs both polls and succeeds on poll #2.
+        // 2. Allow for HTTP latency between two full one-second intervals on a live clock.
         with_scripted_server([
-            json_reply(200u16, "{\"device_code\":\"dc2\",\"user_code\":\"U2\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":2,\"interval\":1}"),
+            json_reply(200u16, "{\"device_code\":\"dc2\",\"user_code\":\"U2\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":10,\"interval\":1}"),
             json_reply(400u16, "{\"error\":\"authorization_pending\"}"),
             json_reply(200u16, "{\"access_token\":\"live-poll-2\",\"token_type\":\"Bearer\"}"),
         ]) { srv =>

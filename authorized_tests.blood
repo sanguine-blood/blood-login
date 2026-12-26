@@ -209,3 +209,38 @@ test "Authorized refreshes once and retries once on 401, and coalesces concurren
         }?
     }
 }
+
+priv layer CloseErrorClient(): http.Client needs { http.Client } {
+    fn close_body(move body: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move body)?
+        fail http.ClientError.Request {
+            method: .Get,
+            url: "https://api.example/data?echo=bearer-token-demo",
+            kind: .Transport { detail: "failed closing bearer%2Dtoken-demo" },
+        }
+    }
+    ..
+}
+
+test "Authorized keeps credentials out of streaming read and close errors after logout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), MemoryStore() } {
+        let prov = Provider { token_url: "https://id.example/token", client_id: "cli" }
+        let o = Origin.parse("https://api.example")?
+        http.ClientStubCtrl.set_default_reply(.Some(.BodyErr { kind: .BodyRead { detail: "failed reading bearer-token-demo" } }))
+        Store.save("a", Token { access: Secret.new("bearer-token-demo") })?
+        provide { CloseErrorClient(), Authorized(AuthorizedConfig { provider: prov, account: "a", origins: [o] }) } {
+            let opened = http.Client.open(http.ClientRequest.get("https://api.example/data?echo=bearer-token-demo"))?
+            let (_, _, body) = http.OpenedResponse.into_parts(move opened)
+            let removed = try Store.remove("a")
+            let read = try http.Client.read_body(mut body, 64u64)
+            let closed = try http.Client.close_body(move body)
+            assert removed == .Ok(true)
+            assert read is .Err(.Request { kind: .BodyRead { .. }, .. })
+            assert closed is .Err(.Request { kind: .Transport { .. }, .. })
+            let echoes: Vec<str> = ["bearer-token-demo", "bearer%2Dtoken-demo"]
+            if read is .Err(e) { assert_no_secret(std.text.show(e), echoes.view_of()) }
+            if closed is .Err(e) { assert_no_secret(std.text.show(e), echoes.view_of()) }
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}

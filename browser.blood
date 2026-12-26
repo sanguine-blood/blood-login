@@ -184,6 +184,8 @@ pub struct Attempt {
     priv state: str
     priv auth_url: str
     priv wake: std.sync.Channel<Result<Secret, Error>>
+    // Releasing the last receiver closes a Blood channel. Keep one for the lifetime of the attempt.
+    priv wake_receiver: std.sync.Receiver<Result<Secret, Error>>
     priv shared: std.sync.Mutex<AttemptShared>
     priv finished: std.sync.WaitFlag
 }
@@ -232,36 +234,36 @@ priv fn authorize_inputs_contain_secret(provider: Provider, secrets: [str]) -> b
             }
         }
     }
-    if !provider.authorize_params.is_empty() {
-        let raw_params = ""
-        let enc_params = ""
-        defer std.text.zeroize(mut raw_params)
-        defer std.text.zeroize(mut enc_params)
-        for i in 0u64..provider.authorize_params.len() {
-            let p = provider.authorize_params[i]
-            if text_contains_secret(p.0, secrets) || text_contains_secret(p.1, secrets) {
-                return true
-            }
-            if i > 0u64 {
-                raw_params.push("&")
-                if has_pct { enc_params.push("&") }
-            }
-            raw_params.push(p.0)
-            raw_params.push("=")
-            raw_params.push(p.1)
-            if has_pct {
-                enc_params.push(percent_component(p.0))
-                enc_params.push("=")
-                enc_params.push(percent_component(p.1))
-            }
-        }
-        if text_contains_secret(raw_params, secrets)
-            || (has_pct && text_contains_secret(enc_params, pct_secrets.view_of()))
-        {
+    authorize_params_contain_secret(provider.authorize_params.view_of(), secrets, pct_secrets.view_of())
+}
+
+priv fn authorize_params_contain_secret(params: [(str, str)], secrets: [str], pct_secrets: [str]) -> bool {
+    if params.is_empty() { return false }
+    let has_pct = !pct_secrets.is_empty()
+    let raw_params = ""
+    let enc_params = ""
+    defer std.text.zeroize(mut raw_params)
+    defer std.text.zeroize(mut enc_params)
+    for i in 0u64..params.len() {
+        let p = params[i]
+        if text_contains_secret(p.0, secrets) || text_contains_secret(p.1, secrets) {
             return true
         }
+        if i > 0u64 {
+            raw_params.push("&")
+            if has_pct { enc_params.push("&") }
+        }
+        raw_params.push(p.0)
+        raw_params.push("=")
+        raw_params.push(p.1)
+        if has_pct {
+            enc_params.push(percent_component(p.0))
+            enc_params.push("=")
+            enc_params.push(percent_component(p.1))
+        }
     }
-    false
+    text_contains_secret(raw_params, secrets)
+        || (has_pct && text_contains_secret(enc_params, pct_secrets))
 }
 
 /// Binds the loopback callback listener and prepares the authorization URL.
@@ -287,6 +289,8 @@ pub fn Attempt.start(provider: Provider, options: BrowserOptions = BrowserOption
             fail e
         }
     }
+    let wake = std.sync.Channel.unbounded<Result<Secret, Error>>()
+    let wake_receiver = wake.with_receiver { rx => rx.share() }
     Attempt {
         listener,
         provider: provider.clone(),
@@ -294,7 +298,8 @@ pub fn Attempt.start(provider: Provider, options: BrowserOptions = BrowserOption
         pkce,
         state,
         auth_url,
-        wake: std.sync.Channel.unbounded<Result<Secret, Error>>(),
+        wake,
+        wake_receiver,
         shared: std.sync.Mutex.new(AttemptShared {}),
         finished: std.sync.WaitFlag.new(),
     }
@@ -374,6 +379,7 @@ priv fn attempt_finish(
 
 /// Waits for the loopback callback (or a concurrent `redeem` call) and exchanges the code for a `Token`.
 pub fn Attempt.wait(a: Attempt) -> Token needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let deadline_ns = callback_deadline(a.options.timeout_ms)
     loop {
         if std.tasks.scope_cancelled() {
             fail Error.Cancelled
@@ -397,8 +403,10 @@ pub fn Attempt.wait(a: Attempt) -> Token needs { http.Client, std.sys.Net, std.s
             .Done { result } => return result?
             .Exchanging => return attempt_wait_finished(a)?
             .Queued => {
-                if (try turn_ch.recv()) is .Err(_) && std.tasks.scope_cancelled() {
-                    fail Error.Cancelled
+                let now = std.sync.wait_clock_ns()
+                if now >= deadline_ns || turn_ch.recv_timeout(deadline_ns - now) is .Err(_) {
+                    if std.tasks.scope_cancelled() { fail Error.Cancelled }
+                    fail Error.TimedOut { detail: "timed out waiting for browser callback" }
                 }
             }
             .Listen => {
@@ -413,7 +421,7 @@ pub fn Attempt.wait(a: Attempt) -> Token needs { http.Client, std.sys.Net, std.s
                         a.state,
                         a.provider.issuer,
                         a.options.app_name,
-                        a.options.timeout_ms,
+                        deadline_ns,
                         a.wake,
                         a.provider.require_iss,
                         cb_secrets,
@@ -479,8 +487,9 @@ pub fn Attempt.redeem(a: Attempt, callback_url: str) -> Token needs { http.Clien
 
 /// Closes the loopback listener and releases resources held by `a`.
 pub fn Attempt.close(move a: Attempt) needs { std.sys.Net } {
-    let Attempt { listener, wake, shared, finished, .. } = move a
+    let Attempt { listener, wake, wake_receiver, shared, finished, .. } = move a
     callback_close(move listener)
+    std.sync.Receiver.release(move wake_receiver)
     std.sync.Channel.release(move wake)
     let inner = std.sync.Mutex.into_inner(move shared)
     drain_wait_sinks(move inner.wait_queue, false)

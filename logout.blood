@@ -112,7 +112,7 @@ pub fn logout(
     timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS,
 ) needs { Store, http.Client, std.tasks.Tasks } fails { Error } {
     if !provider.revoke_url.is_empty() {
-        let _ = validate_url(provider.revoke_url, "revoke_url")?
+        validate_revoke_url(provider.revoke_url)?
         if provider.client_id.is_empty() {
             fail Error.InvalidConfig { detail: "client_id must not be empty" }
         }

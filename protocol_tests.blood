@@ -309,3 +309,76 @@ test "parse_token_response property over generated bodies never crashes and neve
         }
     }
 }
+
+test "provider endpoint queries reject reserved names after form decoding and keep extensions" {
+    let prov = Provider {
+        authorize_url: "https://auth.test/login?tenant=one",
+        token_url: "https://auth.test/token?tenant=one",
+        token_params: [("resource", "first"), ("resource", "second")],
+        client_id: "cli",
+    }
+    validate_provider_urls(prov)?
+    for key in ["state", "%73tate", "redirect_uri", "code_challenge_method", "scope"] {
+        assert (try validate_provider_urls(Provider { authorize_url: "https://auth.test/login?tenant=one&$key=x", ..prov.clone() })) is .Err(.InvalidConfig { .. })
+    }
+    for key in ["grant_type", "%67rant_type", "code_verifier", "client_secret", "device_code"] {
+        assert (try validate_provider_urls(Provider { token_url: "https://auth.test/token?$key=x", ..prov.clone() })) is .Err(.InvalidConfig { .. })
+    }
+}
+
+test "omitted scope uses the request on code exchange and a narrowed refresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), MemoryStore() } {
+        let prov = Provider { token_url: "https://id.example/token", client_id: "cli", scopes: ["read", "write"] }
+        http.ClientStubCtrl.on_post("/token", 200u16, "{\"access_token\":\"access-one\",\"refresh_token\":\"refresh-one\"}")
+        let initial = exchange_code(prov, Secret.new("code-one"), "http://127.0.0.1:9/cb", Secret.new("verifier-one"))?
+        assert initial.scopes == ["read", "write"]
+        Store.save("a", initial)?
+        let narrowed = Provider { token_params: [("scope", "read")], ..prov }
+        let tok = renew(narrowed, "a", initial.access)?
+        assert tok.scopes == ["read"]
+        assert Store.load("a")? is .Some(saved) && saved.scopes == ["read"]
+    }
+}
+
+test "benign code extensions preserve rotated credentials and explicit scope while error codes still win" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), MemoryStore() } {
+        let prov = Provider { token_url: "https://id.example/token", client_id: "cli", token_params: [("scope", "read write")] }
+        http.ClientStubCtrl.on_post("/token", 200u16, "{\"access_token\":\"new-token\",\"refresh_token\":\"rotated-token\",\"code\":\"ok\",\"scope\":\"read\"}")
+        Store.save("a", Token { access: Secret.new("old-token"), refresh: .Some(Secret.new("refresh-one")) })?
+        let tok = renew(prov, "a", Secret.new("old-token"))?
+        assert tok.scopes == ["read"]
+        assert Store.load("a")? is .Some(saved) && saved.refresh == .Some(Secret.new("rotated-token"))
+        let now = std.sys.Clock.wall()
+        assert (try parse_token_response(200u16, "{\"code\":\"vendor_problem\"}", now, [])) is .Err(.OAuth { code: "vendor_problem", .. })
+        assert (try parse_token_response(200u16, "{\"access_token\":\"abc\",\"code\":\"ok\",\"error\":\"invalid_grant\"}", now, [])) is .Err(.OAuth { code: "invalid_grant", .. })
+    }
+}
+
+test "device and revocation endpoint queries reject collisions with generated form fields" {
+    let prov = Provider { token_url: "https://id.example/token", client_id: "cli" }
+    assert (try validate_provider_urls(Provider { device_url: "https://id.example/device?client%5Fid=x", ..prov.clone() })) is .Err(.InvalidConfig { .. })
+    assert (try validate_provider_urls(Provider { revoke_url: "https://id.example/revoke?token=x", ..prov })) is .Err(.InvalidConfig { .. })
+}
+
+test "configured login errors win over token-shaped responses with a top-level code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), MemoryStore() } {
+        let prov = Provider { token_url: "https://id.example/token", client_id: "cli", login_needed: ["reauthenticate"] }
+        http.ClientStubCtrl.on_post("/token", 200u16, "{\"access_token\":\"not-valid\",\"code\":\"reauthenticate\"}")
+        Store.save("a", Token { access: Secret.new("old-token"), refresh: .Some(Secret.new("refresh-one")) })?
+        assert (try renew(prov, "a", Secret.new("old-token"))) is .Err(.LoginNeeded { .. })
+    }
+}
+
+test "token scope must use one form field while repeated resource extensions stay valid" {
+    let prov = Provider { token_url: "https://id.example/token", client_id: "cli" }
+    let single = Provider { token_params: [("scope", "read"), ("resource", "one"), ("resource", "two")], ..prov.clone() }
+    validate_provider_urls(single)?
+    for invalid in [
+        Provider { token_url: "https://id.example/token?%73cope=write", ..single.clone() },
+        Provider { token_params: [("scope", "read"), ("scope", "write")], ..prov.clone() },
+        Provider { secret_token_params: [("scope", Secret.new("write"))], ..single },
+        Provider { secret_token_params: [("scope", Secret.new("read")), ("scope", Secret.new("write"))], ..prov },
+    ] {
+        assert (try validate_provider_urls(invalid)) is .Err(.InvalidConfig { .. })
+    }
+}

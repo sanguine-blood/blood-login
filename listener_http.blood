@@ -337,7 +337,7 @@ priv fn evaluate_callback_request(
             response: callback_html_response(400u16, app_name, "Invalid sign-in state", "This callback does not match the active sign-in session."),
         }
         .Some(.Ok(code)) => CallbackDecision {
-            response: callback_html_response(200u16, app_name, "Sign-in complete", "You may close this tab and return to your terminal."),
+            response: callback_html_response(200u16, app_name, "Authorization received", "Return to your terminal to check whether sign-in succeeded. You may close this tab."),
             outcome: .Some(.Ok(code)),
         }
         .Some(.Err(err)) => CallbackDecision {

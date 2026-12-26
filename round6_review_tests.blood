@@ -1,7 +1,8 @@
 /// Regression tests for PR #1 review findings (TDD red-green verification).
 namespace login
 
-priv layer TransientUnreadableStateEpochStore(state_path: str): Store needs { Store, std.sys.Fs } {
+// Exercise the missing epoch path even when the test user can read mode-0000 files.
+priv layer UnavailableEpochStore(): Store needs { Store } {
     fn load(account: str) -> Option<Token> fails { Error } { Store.load(account)? }
     fn save(account: str, token: Token) fails { Error } { Store.save(account, token)? }
     fn remove(account: str) -> bool fails { Error } { Store.remove(account)? }
@@ -17,17 +18,7 @@ priv layer TransientUnreadableStateEpochStore(state_path: str): Store needs { St
     fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
         Store.mark_dead_if_unchanged(account, expected, rt, reason)?
     }
-    fn refresh_epoch(account: str) -> Option<u64> {
-        let fd_res = try std.sys.Fs.open(state_path, .ReadNonBlockNoFollow)
-        if move fd_res is .Ok(fd) {
-            std.sys.set_file_mode(fd, 0o000u32) ?? ()
-            let ep = Store.refresh_epoch(account)
-            std.sys.set_file_mode(fd, 0o600u32) ?? ()
-            std.sys.Fs.close_quiet(move fd)
-            return ep
-        }
-        Store.refresh_epoch(account)
-    }
+    fn refresh_epoch(_account: str) -> Option<u64> { .None }
     fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) fails { Error } {
         Store.record_refresh_commit(account, replaced_hash, new_hash)?
     }
@@ -53,30 +44,27 @@ test "unreadable state file during refresh_epoch never returns stale expired tok
                 Store.save("a", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
                 let t1 = token(prov, "a")?
                 assert t1.access.reveal() == "short-v1"
-                // Skip only if running as root where mode 0000 is still readable.
+                // Verify FileStore's permission error mapping on hosts that enforce mode bits.
                 let fd = std.sys.Fs.open(state_path, .ReadNonBlockNoFollow)?
-                let unreadable = {
+                {
                     defer {
                         std.sys.set_file_mode(fd, 0o600u32) ?? ()
                         std.sys.Fs.close_quiet(move fd)
                     }
                     std.sys.set_file_mode(fd, 0o000u32)?
-                    (try std.sys.Fs.read_regular_bounded_nofollow(state_path, 512u64)) is .Err(_)
+                    if (try std.sys.Fs.read_regular_bounded_nofollow(state_path, 512u64)) is .Err(_) {
+                        assert Store.refresh_epoch("a") is .None
+                    }
                 }
                 let commit_now = Store.read_refresh_commit("a")?
                 let cur_now = Store.load("a")?
                 assert commit_now.gen == 1u64
                 assert cur_now is .Some(cn) && commit_now.new_hash == token_commit_fingerprint(cn)
-                assert unreadable
-                if unreadable {
-                    provide { TransientUnreadableStateEpochStore(state_path) } {
-                        let c_in = Store.read_refresh_commit("a")?
-                        assert c_in.gen == 1u64
-                        let t2 = token(prov, "a")?
-                        assert t2.access.reveal() == "fresh-v2"
-                    }
-                    assert srv.request_count() == 2u64
+                provide { UnavailableEpochStore() } {
+                    let t2 = token(prov, "a")?
+                    assert t2.access.reveal() == "fresh-v2"
                 }
+                assert srv.request_count() == 2u64
             }
         }?
     }
