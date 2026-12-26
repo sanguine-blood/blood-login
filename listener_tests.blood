@@ -38,6 +38,13 @@ priv fn assert_page_headers(resp: str) {
     assert resp.contains("Content-Security-Policy: default-src 'none'")
 }
 
+test "callback HTML strips controls and escapes text once without changing Unicode" {
+    let page = callback_html_response(400u16, "Café\u{202E} & 雪", "Bad <input>", "Try\r\n\"again\" &amp; 'later'")
+    assert_page_headers(page)
+    assert page.contains("<title>Café &amp; 雪 - Bad &lt;input&gt;</title>")
+    assert page.contains("<p>Try&quot;again&quot; &amp;amp; &#39;later&#39;</p>")
+}
+
 test "callback listener rejects bad methods, paths, hosts, states, oversized heads, and accepts only valid callback" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let listener = callback_bind(Redirect { host: .Ip, ports: [], path: "/auth/callback" })?

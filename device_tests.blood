@@ -156,7 +156,10 @@ test "device poll doubles the first connection timeout and never shortens slow_d
                 }
                 let res = provide { std.sys.Clock.Test, SlowTestClockPrompt(0i64) } {
                     std.sys.Clock.Test.reset()
-                    try device(prov)
+                    let result = try device(prov)
+                    // The first poll consumes 5 seconds. The next 10-second wait would exceed the 14-second lifetime.
+                    assert std.sys.Clock.TestControl.reading() == 5_000_000_000u64
+                    result
                 }
                 assert res == .Err(.Expired)
                 assert http.ClientStubCtrl.request_count() == 2u64

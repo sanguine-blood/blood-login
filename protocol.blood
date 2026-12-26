@@ -230,24 +230,27 @@ priv fn push_provider_token_params(mut pairs: Vec<(str, str)>, provider: Provide
 
 priv fn percent_component(s: str) -> str {
     let out = ""
-    std.enc.push_percent(mut out, s, .Component)
+    std.url.encode_component(mut out, s)
     out
 }
 
 priv fn percent_form(s: str) -> str {
     let out = ""
-    std.enc.push_percent(mut out, s, .Form)
+    std.url.encode_form(mut out, s)
     out
+}
+
+/// Append to an empty field list or an existing query whose first field is already present.
+priv fn append_query_field(mut out: str, key: str, value: str, encoding: std.url.QueryEncoding) {
+    if !out.is_empty() { out.push("&") }
+    std.url.push_query(mut out, key, value, encoding)
 }
 
 /// Encodes `pairs` as `application/x-www-form-urlencoded`.
 priv fn form_encode(pairs: [(str, str)]) -> str {
     let out = ""
-    for i in 0u64..pairs.len() {
-        if i > 0u64 { out.push("&") }
-        std.enc.push_percent(mut out, pairs[i].0, .Form)
-        out.push("=")
-        std.enc.push_percent(mut out, pairs[i].1, .Form)
+    for p in pairs {
+        append_query_field(mut out, p.0, p.1, .Form)
     }
     out
 }
@@ -279,33 +282,18 @@ priv fn authorize_url(provider: Provider, redirect_uri: str, pkce: Pkce, state: 
             fail Error.InvalidConfig { detail: "authorize_params must not override reserved parameter '${sanitize_text(p.0)}'" }
         }
     }
-    let out = provider.authorize_url.clone()
-    let joint = if !out.contains("?") {
-        "?"
-    } else if out.ends_with("?") || out.ends_with("&") {
-        ""
-    } else {
-        "&"
-    }
-    out.push(joint)
-    out.push("response_type=code&client_id=")
-    out.push(percent_component(provider.client_id))
-    out.push("&redirect_uri=")
-    out.push(percent_component(redirect_uri))
+    let out = ""
+    std.url.push_with_query(mut out, provider.authorize_url, "response_type", "code", .Percent)
+    append_query_field(mut out, "client_id", provider.client_id, .Percent)
+    append_query_field(mut out, "redirect_uri", redirect_uri, .Percent)
     if !provider.scopes.is_empty() {
-        let joined = std.text.join(provider.scopes, " ")
-        out.push("&scope=")
-        out.push(percent_component(joined))
+        append_query_field(mut out, "scope", std.text.join(provider.scopes, " "), .Percent)
     }
-    out.push("&code_challenge=")
-    out.push(percent_component(pkce.challenge))
-    out.push("&code_challenge_method=S256&state=")
-    out.push(percent_component(state))
+    append_query_field(mut out, "code_challenge", pkce.challenge, .Percent)
+    append_query_field(mut out, "code_challenge_method", "S256", .Percent)
+    append_query_field(mut out, "state", state, .Percent)
     for p in provider.authorize_params {
-        out.push("&")
-        out.push(percent_component(p.0))
-        out.push("=")
-        out.push(percent_component(p.1))
+        append_query_field(mut out, p.0, p.1, .Percent)
     }
     out
 }

@@ -129,6 +129,33 @@ test "authorize_url encodes parameters, preserves existing query, and omits secr
     assert_no_secret(url, ["verifier-secret-xyz", "do-not-put-in-url"])
 }
 
+test "authorization preserves query values ending in a question mark and uses one separator" {
+    let pkce = Pkce { verifier: Secret.new("verifier"), challenge: "challenge" }
+    for suffix in [("", "?"), ("?", "?"), ("?tenant=a&", "?tenant=a&"), ("?tenant=a?", "?tenant=a?&")] {
+        let prov = Provider {
+            authorize_url: "https://id.test/authorize${suffix.0}",
+            token_url: "https://id.test/token",
+            client_id: "cli",
+        }
+        let url = authorize_url(prov, "http://127.0.0.1:9/cb", pkce, "state")?
+        assert url.starts_with("https://id.test/authorize${suffix.1}response_type=code&client_id=cli&")
+    }
+}
+
+test "authorization and form fields preserve order, duplicates and UTF-8 with distinct space encoding" {
+    let prov = Provider {
+        authorize_url: "https://id.test/authorize",
+        token_url: "https://id.test/token",
+        client_id: "cli",
+        authorize_params: [("resource", "a b+c"), ("resource", "雪&=%"), ("x y", "")],
+    }
+    let pkce = Pkce { verifier: Secret.new("verifier"), challenge: "challenge" }
+    let url = authorize_url(prov, "http://127.0.0.1:9/cb", pkce, "state")?
+    assert url.ends_with("&resource=a%20b%2Bc&resource=%E9%9B%AA%26%3D%25&x%20y=")
+    assert form_encode(prov.authorize_params.view_of()) == "resource=a+b%2Bc&resource=%E9%9B%AA%26%3D%25&x+y="
+    assert authorize_inputs_contain_secret(prov, ["%3D%25&x%20y="])
+}
+
 test "token endpoint sends form, Connection close, token_params, and client auth in Body or Basic" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
         let ok_json = "{\"access_token\":\"acc-1\",\"refresh_token\":\"ref-1\",\"id_token\":\"id-1\",\"token_type\":\"bearer\",\"expires_in\":3600,\"scope\":\"read write\"}"

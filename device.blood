@@ -127,11 +127,10 @@ priv fn device_sleep(wait_ns: u64) needs { std.sys.Clock, std.tasks.Tasks } fail
         fail Error.Cancelled
     }
     if wait_ns == 0u64 { return }
-    // Live OS monotonic clocks track `wait_clock_ns()` within 1 s, whereas virtual test clocks start from a synthetic epoch and require `Clock.sleep` to advance virtual time.
-    let c0 = std.sys.Clock.now()
-    let m0 = std.sync.wait_clock_ns()
-    let diff = if c0 >= m0 { c0 - m0 } else { m0 - c0 }
-    if diff < 1_000_000_000u64 {
+    // Clock.Live reads the host monotonic clock. The VM's wait clock can start at zero alongside Clock.Test but advances independently.
+    let before = std.perf.now_ns()
+    let now = std.sys.Clock.now()
+    if before <= now && now <= std.perf.now_ns() {
         if (try std.tasks.sleep(std.time.nanos(wait_ns))) is .Err(_) {
             fail Error.Cancelled
         }

@@ -244,22 +244,16 @@ priv fn authorize_params_contain_secret(params: [(str, str)], secrets: [str], pc
     let enc_params = ""
     defer std.text.zeroize(mut raw_params)
     defer std.text.zeroize(mut enc_params)
-    for i in 0u64..params.len() {
-        let p = params[i]
+    for p in params {
         if text_contains_secret(p.0, secrets) || text_contains_secret(p.1, secrets) {
             return true
         }
-        if i > 0u64 {
-            raw_params.push("&")
-            if has_pct { enc_params.push("&") }
-        }
+        if !raw_params.is_empty() { raw_params.push("&") }
         raw_params.push(p.0)
         raw_params.push("=")
         raw_params.push(p.1)
         if has_pct {
-            enc_params.push(percent_component(p.0))
-            enc_params.push("=")
-            enc_params.push(percent_component(p.1))
+            append_query_field(mut enc_params, p.0, p.1, .Percent)
         }
     }
     text_contains_secret(raw_params, secrets)
