@@ -3,19 +3,19 @@ namespace login
 
 /// RFC 7636 PKCE verifier and S256 challenge pair. `Show` prints `<secret>` for `verifier`.
 @derive(std.Eq, std.Show)
-pub struct Pkce {
-    pub verifier: Secret
-    pub challenge: str
+priv struct Pkce {
+    priv verifier: Secret
+    priv challenge: str
 }
 
 /// Computes the RFC 7636 S256 challenge (`BASE64URL-NOPAD(SHA256(verifier))`).
-pub fn pkce_challenge(verifier: str) -> str {
+priv fn pkce_challenge(verifier: str) -> str {
     let digest = std.crypto.sha256(verifier)
     std.enc.base64_str(digest, .UrlNoPad)
 }
 
 /// Generates a fresh 256-bit PKCE verifier (43 base64url characters) and its S256 challenge.
-pub fn generate_pkce() -> Pkce needs { std.sys.Random } fails { Error } {
+priv fn generate_pkce() -> Pkce needs { std.sys.Random } fails { Error } {
     let raw_res = try std.sys.Random.bytes(32u64)
     let .Ok(raw) = move raw_res else {
         fail Error.Protocol { detail: "random generator failed creating PKCE verifier" }
@@ -28,7 +28,7 @@ pub fn generate_pkce() -> Pkce needs { std.sys.Random } fails { Error } {
 }
 
 /// Generates a fresh random `state` token with 192 bits of entropy (32 base64url characters).
-pub fn generate_state() -> str needs { std.sys.Random } fails { Error } {
+priv fn generate_state() -> str needs { std.sys.Random } fails { Error } {
     let raw_res = try std.sys.Random.bytes(24u64)
     let .Ok(raw) = move raw_res else {
         fail Error.Protocol { detail: "random generator failed creating OAuth state" }
@@ -94,8 +94,8 @@ priv fn validate_url(url: str, field: str) -> http.Url fails { Error } {
     }
 }
 
-/// Validates a URL received from a remote server (`Error.Protocol` on failure), optionally allowing `#fragment` for browser links.
-priv fn validate_server_url(url: str, field: str, allow_fragment: bool) -> http.Url fails { Error } {
+/// Validates a URL received from a remote server (`Error.Protocol` on failure), optionally allowing `#fragment` for browser links and loopback `http://` only when the originating endpoint itself used loopback `http://`.
+priv fn validate_server_url(url: str, field: str, allow_fragment: bool, allow_loopback_http: bool) -> http.Url fails { Error } {
     if url.is_empty() {
         fail Error.Protocol { detail: "$field must not be empty" }
     }
@@ -123,10 +123,10 @@ priv fn validate_server_url(url: str, field: str, allow_fragment: bool) -> http.
     match parsed.scheme {
         .Https => parsed
         .Http => {
-            if is_loopback_host(parsed.host) {
+            if allow_loopback_http && is_loopback_host(parsed.host) {
                 parsed
             } else {
-                fail Error.Protocol { detail: "$field must use https (http is allowed only for loopback addresses)" }
+                fail Error.Protocol { detail: "$field must use https" }
             }
         }
     }
@@ -139,6 +139,7 @@ priv fn validate_provider_urls(provider: Provider) fails { Error } {
     if provider.require_iss && provider.issuer.is_empty() {
         fail Error.InvalidConfig { detail: "require_iss requires a non-empty issuer" }
     }
+    validate_provider_token_params(provider)?
     let _ = validate_url(provider.token_url, "token_url")?
     if !provider.authorize_url.is_empty() {
         let _ = validate_url(provider.authorize_url, "authorize_url")?
@@ -175,11 +176,27 @@ priv fn is_reserved_token_param(name: str) -> bool {
         || name == "client_secret"
 }
 
-priv fn validate_token_params(params: [(str, str)]) fails { Error } {
-    for p in params {
+priv fn validate_provider_token_params(provider: Provider) fails { Error } {
+    for p in provider.token_params {
         if is_reserved_token_param(p.0) {
             fail Error.InvalidConfig { detail: "token_params must not override reserved parameter '${sanitize_text(p.0)}'" }
         }
+    }
+    for p in provider.secret_token_params {
+        if is_reserved_token_param(p.0) {
+            fail Error.InvalidConfig { detail: "secret_token_params must not override reserved parameter '${sanitize_text(p.0)}'" }
+        }
+    }
+}
+
+priv fn push_provider_token_params(mut pairs: Vec<(str, str)>, provider: Provider) {
+    for tp in provider.token_params {
+        pairs.push((tp.0.clone(), tp.1.clone()))
+    }
+    for stp in provider.secret_token_params {
+        let raw_val = stp.1.reveal()
+        defer std.text.zeroize(mut raw_val)
+        pairs.push((stp.0.clone(), raw_val.clone()))
     }
 }
 
@@ -215,13 +232,16 @@ priv fn wipe_pairs(mut pairs: Vec<(str, str)>) {
 }
 
 /// Builds the browser authorization URL with PKCE S256, `state`, scopes, and `authorize_params`.
-pub fn authorize_url(provider: Provider, redirect_uri: str, pkce: Pkce, state: str) -> str fails { Error } {
+priv fn authorize_url(provider: Provider, redirect_uri: str, pkce: Pkce, state: str) -> str fails { Error } {
     validate_provider_urls(provider)?
     if provider.authorize_url.is_empty() {
         fail Error.InvalidConfig { detail: "authorize_url must not be empty" }
     }
     if redirect_uri.is_empty() {
         fail Error.InvalidConfig { detail: "redirect_uri must not be empty" }
+    }
+    if pkce.challenge.is_empty() {
+        fail Error.InvalidConfig { detail: "pkce challenge must not be empty" }
     }
     if state.is_empty() {
         fail Error.InvalidConfig { detail: "state must not be empty" }
@@ -304,7 +324,7 @@ priv fn is_transient_client_error(err: http.ClientError) -> bool {
             .Timeout { .. }
             | .Connect { .. }
             | .Dns { .. }
-            | .Tls { .. }
+            | .Tls { kind: .Closed, .. }
             | .Transport { .. }
             | .BodyRead { .. } => true
             _ => false
@@ -316,6 +336,32 @@ priv fn is_transient_client_error(err: http.ClientError) -> bool {
 priv struct PostFormError {
     priv err: Error
     priv transient: bool
+}
+
+/// Single internal wrapper around `http`'s request zeroizer so coupling stays localized to one function.
+priv fn zeroize_http_request(mut req: http.ClientRequest) {
+    http.internal.zeroize_client_request(mut req)
+}
+
+priv fn wipe_optional_str(mut opt: Option<str>) {
+    let prev = std.mem.replace(mut opt, .None)
+    if move prev is .Some(s) {
+        std.text.zeroize(mut s)
+    }
+}
+
+/// Encodes `client_id` and `secret` into RFC 6749 section 2.3.1 Basic credentials (`BASE64(form(id):form(secret))`), zeroizing all intermediate buffers.
+priv fn encode_basic_credentials(client_id: str, secret: Secret) -> str {
+    let enc_id = percent_form(client_id)
+    let raw_sec = secret.reveal()
+    defer std.text.zeroize(mut raw_sec)
+    let enc_sec = percent_form(raw_sec)
+    defer std.text.zeroize(mut enc_sec)
+    let joined = "${enc_id}:${enc_sec}"
+    defer std.text.zeroize(mut joined)
+    let joined_bytes = std.bytes.of_str(joined)
+    defer std.crypto.Wipe.wipe_in_place(mut joined_bytes)
+    std.enc.base64_str(joined_bytes.view_of(), .Standard)
 }
 
 /// Sends a form-encoded POST and distinguishes transient transport failures from permanent HTTP errors.
@@ -341,15 +387,7 @@ priv fn post_form_raw(
     let basic_header: Option<str> = match provider.client_secret {
         .Some(sec) => match provider.secret_in {
             .Basic => {
-                // RFC 6749 section 2.3.1: form-url-encode id and secret before joining with ':' and Base64.
-                let enc_id = percent_form(provider.client_id)
-                let raw_sec = sec.reveal()
-                defer std.text.zeroize(mut raw_sec)
-                let enc_sec = percent_form(raw_sec)
-                defer std.text.zeroize(mut enc_sec)
-                let joined = "${enc_id}:${enc_sec}"
-                defer std.text.zeroize(mut joined)
-                let b64 = std.enc.base64_str(std.bytes.of_str(joined).view_of(), .Standard)
+                let b64 = encode_basic_credentials(provider.client_id, sec)
                 defer std.text.zeroize(mut b64)
                 .Some("Basic $b64")
             }
@@ -364,6 +402,7 @@ priv fn post_form_raw(
             .None
         }
     }
+    defer wipe_optional_str(mut basic_header)
     let body = form_encode(form_pairs.view_of())
     defer std.text.zeroize(mut body)
     let req = match try {
@@ -371,22 +410,19 @@ priv fn post_form_raw(
             .with_header("Content-Type", "application/x-www-form-urlencoded")?
             .with_header("Accept", "application/json")?
             .with_header("Connection", "close")?
-            .with_text_body(body)
-            .with_timeout(endpoint_timeout(timeout_ms))
-            .with_max_response_bytes(MAX_ENDPOINT_RESPONSE_BYTES)
-        if basic_header is .Some(auth) {
+        let r = if basic_header is .Some(auth) {
             r.with_header("Authorization", auth)?
         } else {
             r
         }
+        r.with_text_body(body)
+            .with_timeout(endpoint_timeout(timeout_ms))
+            .with_max_response_bytes(MAX_ENDPOINT_RESPONSE_BYTES)
     } {
         .Ok(r) => move r
         .Err(_) => fail PostFormError { err: Error.InvalidConfig { detail: "failed to construct $context request headers" }, transient: false }
     }
-    if move basic_header is .Some(auth) {
-        std.text.zeroize(mut auth)
-    }
-    defer http.internal.zeroize_client_request(mut req)
+    defer zeroize_http_request(mut req)
     let resp = match try http.Client.execute(req) {
         .Ok(r) => move r
         .Err(e) => {
@@ -416,19 +452,21 @@ priv fn post_form(
     }
 }
 
-priv fn collect_provider_secrets(provider: Provider, extra: [str]) -> Vec<str> {
+priv fn collect_provider_secrets(provider: Provider, extra: [str]) -> Vec<str> from {} {
     let out: Vec<str> = []
     if provider.client_secret is .Some(cs) && !cs.is_empty() {
         let raw_sec = cs.reveal()
         defer std.text.zeroize(mut raw_sec)
         out.push(raw_sec.clone())
         if provider.secret_in is .Basic {
-            let enc_id = percent_form(provider.client_id)
-            let enc_sec = percent_form(raw_sec)
-            defer std.text.zeroize(mut enc_sec)
-            let joined = "${enc_id}:${enc_sec}"
-            defer std.text.zeroize(mut joined)
-            out.push(std.enc.base64_str(std.bytes.of_str(joined).view_of(), .Standard))
+            out.push(encode_basic_credentials(provider.client_id, cs))
+        }
+    }
+    for stp in provider.secret_token_params {
+        if !stp.1.is_empty() {
+            let raw_val = stp.1.reveal()
+            defer std.text.zeroize(mut raw_val)
+            out.push(raw_val.clone())
         }
     }
     for s in extra {
@@ -443,14 +481,12 @@ priv fn post_token_pairs_classified(
     timeout_ms: u64,
     extra_secrets: [str],
 ) -> Token needs { http.Client, std.sys.Clock } fails { ClassifiedError } {
-    if (try validate_token_params(provider.token_params.view_of())) is .Err(error) {
+    if (try validate_provider_token_params(provider)) is .Err(error) {
         fail ClassifiedError { raw_code: "", error }
     }
     let secrets = collect_provider_secrets(provider, extra_secrets)
     defer wipe_str_vec(mut secrets)
-    for tp in provider.token_params {
-        pairs.push((tp.0.clone(), tp.1.clone()))
-    }
+    push_provider_token_params(mut pairs, provider)
     let (status, body) = match try post_form(
         provider.token_url,
         provider,

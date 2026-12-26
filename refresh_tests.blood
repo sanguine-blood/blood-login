@@ -136,39 +136,47 @@ test "refresh coalesces concurrent tasks, shares failures, respects concurrent s
                 Store.save("good", Token { access: Secret.new("good-now"), expires: .Some(future) })?
 
                 // 6 tasks refresh "shared" -> 1 HTTP request; meanwhile "good" returns immediately without waiting!
-                scope {
-                    let tasks = Vec.new_linear<std.tasks.Task<Result<Token, Error>, std.tasks.NoError>>()
-                    for _ in 0u64..6u64 {
-                        tasks.push_linear(fork { try token(prov, "shared") })
+                let lock_ch = std.sync.Channel.unbounded<()>()
+                defer std.sync.Channel.release(move lock_ch)
+                let join_ch = std.sync.Channel.unbounded<()>()
+                defer std.sync.Channel.release(move join_ch)
+                provide { SignalLockStore(move lock_ch.sink(), move join_ch.sink()) } {
+                    scope {
+                        let tasks = Vec.new_linear<std.tasks.Task<Result<Token, Error>, std.tasks.NoError>>()
+                        for _ in 0u64..6u64 {
+                            tasks.push_linear(fork { try token(prov, "shared") })
+                        }
+                        let arrived = srv.wait_requests(1u64)
+                        for _ in 0u64..5u64 { let _ = try join_ch.recv() }
+                        // Good token on another account returns immediately while "shared" is held!
+                        let good_res = try token(prov, "good")
+                        srv.release()
+                        tasks.drain_with { move t =>
+                            let res = std.tasks.Task.join_ok(move t)
+                            assert res is .Ok(tok) && tok.access.reveal() == "shared-new"
+                        }
+                        assert arrived
+                        assert good_res is .Ok(gt) && gt.access.reveal() == "good-now"
                     }
-                    let arrived = srv.wait_requests(1u64)
-                    // Good token on another account returns immediately while "shared" is held!
-                    let good_res = try token(prov, "good")
-                    srv.release()
-                    tasks.drain_with { move t =>
-                        let res = std.tasks.Task.join_ok(move t)
-                        assert res is .Ok(tok) && tok.access.reveal() == "shared-new"
-                    }
-                    assert arrived
-                    assert good_res is .Ok(gt) && gt.access.reveal() == "good-now"
-                }
-                assert srv.request_count() == 1u64
+                    assert srv.request_count() == 1u64
 
-                // 5 tasks refresh "failing" -> 1 HTTP request, all 5 share the failure!
-                Store.save("failing", Token { access: Secret.new("old-f"), refresh: .Some(Secret.new("rt-f1")), expires: .Some(expired) })?
-                scope {
-                    let tasks = Vec.new_linear<std.tasks.Task<Result<Token, Error>, std.tasks.NoError>>()
-                    for _ in 0u64..5u64 {
-                        tasks.push_linear(fork { try token(prov, "failing") })
+                    // 5 tasks refresh "failing" -> 1 HTTP request, all 5 share the failure!
+                    Store.save("failing", Token { access: Secret.new("old-f"), refresh: .Some(Secret.new("rt-f1")), expires: .Some(expired) })?
+                    scope {
+                        let tasks = Vec.new_linear<std.tasks.Task<Result<Token, Error>, std.tasks.NoError>>()
+                        for _ in 0u64..5u64 {
+                            tasks.push_linear(fork { try token(prov, "failing") })
+                        }
+                        assert srv.wait_requests(2u64)
+                        for _ in 0u64..4u64 { let _ = try join_ch.recv() }
+                        srv.release()
+                        tasks.drain_with { move t =>
+                            let res = std.tasks.Task.join_ok(move t)
+                            assert res is .Err(.Http { .. })
+                        }
                     }
-                    assert srv.wait_requests(2u64)
-                    srv.release()
-                    tasks.drain_with { move t =>
-                        let res = std.tasks.Task.join_ok(move t)
-                        assert res is .Err(.Http { .. })
-                    }
+                    assert srv.request_count() == 2u64
                 }
-                assert srv.request_count() == 2u64
 
                 // Sign-in during refresh wins over the refresh.
                 Store.save("replaced", Token { access: Secret.new("old-r"), refresh: .Some(Secret.new("rt-r1")), expires: .Some(expired) })?
@@ -203,9 +211,13 @@ test "unwritable store sends nothing to server, and cross-process refresh lock p
                 Store.save("ro", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
                 chmod_path(dir, "500")
                 defer chmod_path(dir, "700")
-                let res = try token(prov, "ro")
-                assert res is .Err(.Store { path, .. }) && path == store_path
-                assert srv.request_count() == 0u64
+                let probe_blocked = (try std.sys.write_text("${dir}/root-check", "")) is .Err(_)
+                let _ = try std.sys.Fs.remove("${dir}/root-check")
+                if probe_blocked {
+                    let res = try token(prov, "ro")
+                    assert res is .Err(.Store { path, .. }) && path == store_path
+                    assert srv.request_count() == 0u64
+                }
             }
         }?
 
@@ -286,31 +298,24 @@ test "cancelled refresh finishes and saves token, cancelled follower returns at 
             let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
             provide { FileStore(store_path) } {
                 Store.save("shield", Token { access: Secret.new("old-sh"), refresh: .Some(Secret.new("rt-sh1")), expires: .Some(expired) })?
-                // 1a. Leader scope cancelled while server is still holding the response: cancel-detector releases the server only after the scope is cancelled, and the shielded refresh still finishes and saves the new token to disk.
+                // 1a. Leader scope cancelled deterministically AFTER the refresh POST reaches the server: shielded refresh still finishes and saves the new token to disk.
                 let never_set = std.sync.WaitFlag.new()
                 defer std.sync.WaitFlag.close(move never_set)
                 let cancel_seen = std.sync.WaitFlag.new()
                 defer std.sync.WaitFlag.close(move cancel_seen)
-                let timed_out = scope {
+                scope {
+                    let leader_task = fork {
+                        run_cancelled_refresh_pair(prov, "shield", never_set, cancel_seen)
+                    }
+                    assert srv.wait_requests(1u64)
                     let releaser = fork {
-                        // Wait until the refresh POST reaches the server AND the timeout cancels the scope, then reply!
-                        let _ = srv.wait_requests(1u64)
                         let _ = cancel_seen.wait_cancel(.Some(5_000_000_000u64))
                         srv.release()
                     }
-                    let did_timeout = try {
-                        with_timeout(std.time.millis(120)) {
-                            run_cancelled_refresh_pair(prov, "shield", never_set, cancel_seen)
-                        }
-                        false
-                    } catch {
-                        std.tasks.Timeout {} => true
-                    }
+                    std.tasks.Task.cancel(move leader_task)
                     cancel_seen.notify_all()
                     std.tasks.Task.join_ok(move releaser)
-                    did_timeout
                 }
-                assert timed_out
                 // New rotated token MUST be in the store afterwards!
                 let stored = Store.load("shield")?
                 assert stored is .Some(t) && t.access.reveal() == "saved-after-cancel" && t.refresh == .Some(Secret.new("rt-saved"))

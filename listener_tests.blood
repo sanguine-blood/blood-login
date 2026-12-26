@@ -1,6 +1,23 @@
 /// Stage 2 tests for the loopback callback listener and port selection (criteria 3, 4, 16).
 namespace login
 
+priv fn callback_wait(
+    l: CallbackListener,
+    expected_state: str,
+    expected_issuer: str,
+    app_name: str,
+    timeout_ms: u64,
+    external_wake: std.sync.Channel<Result<Secret, Error>>,
+    require_iss: bool = false,
+    secrets: Vec<str> = [],
+) -> Secret needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Error } {
+    match callback_wait_outcome(l, expected_state, expected_issuer, app_name, timeout_ms, external_wake, require_iss, secrets) {
+        .Remote { result } => result?
+        .WakeClosed => fail Error.Cancelled
+        .LocalError { error } => fail error
+    }
+}
+
 priv fn send_raw_http(port: u16, raw_req: str) -> str needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let conn = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer srv_fd_close(move conn)
@@ -217,18 +234,18 @@ test "callback port selection picks any free port, falls back to second port, an
         }
         defer srv_fd_close(move busy2)
 
-        // Pick a third port we release immediately so it is free for fallback.
-        let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        let p_free = match try std.sys.Net.local_port(probe) {
-            .Ok(p) => p
-            .Err(e) => { srv_fd_close(move probe); fail e }
-        }
-        srv_fd_close(move probe)
+        // Pick two dual-stack-free fallback ports so IPv6 or parallel test races cannot flake the bind.
+        let pr1 = callback_bind(Redirect { host: .Localhost, ports: [], path: "/probe" })?
+        let p_free1 = pr1.port
+        let pr2 = callback_bind(Redirect { host: .Localhost, ports: [], path: "/probe" })?
+        let p_free2 = pr2.port
+        callback_close(move pr1)
+        callback_close(move pr2)
 
-        // Second port selected when first is taken.
-        let fallback = callback_bind(Redirect { host: .Localhost, ports: [p1, p_free], path: "/auth/callback" })?
-        assert fallback.port == p_free
-        assert fallback.redirect_uri == "http://localhost:$p_free/auth/callback"
+        // Fallback port selected when first is taken.
+        let fallback = callback_bind(Redirect { host: .Localhost, ports: [p1, p_free1, p_free2], path: "/auth/callback" })?
+        assert fallback.port == p_free1 || fallback.port == p_free2
+        assert fallback.redirect_uri == "http://localhost:${fallback.port}/auth/callback"
         callback_close(move fallback)
 
         // All ports taken -> BindFailed naming every configured port.

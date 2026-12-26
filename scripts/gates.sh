@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs every check on the library, several at a time, and prints the whole log of each one that fails.
-# Needs blood, bandage (macOS), python3, and shellcheck. The logs are in target/gates.
+# Needs blood, bandage (macOS), and shellcheck. The logs are in target/gates.
 # There are no here-documents in this script and no pipe goes to diff, because macOS puts both into /tmp, which can be out of bounds in a sandbox.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit
@@ -25,7 +25,7 @@ gate_example() {
     blood --db "$logs/example" build demo.main -o "$logs/demo.main" || return
     blood --db "$logs/example" build demo.chatgpt.main -o "$logs/demo.chatgpt.main" || return
     empty_store="$logs/chatgpt-absent-$$.json"
-    said=$("$logs/demo.chatgpt.main" "$empty_store" 2>&1)
+    said=$("$logs/demo.chatgpt.main" "$empty_store" 2>&1) || return
     echo "$said"
     [[ $said == *"no stored login for app_EMoamEEZ73f0CkXaXp7hrann"* ]]
 }
@@ -98,13 +98,13 @@ grants() { sed -n '/^    grants: \[$/,/^    \]$/p'; }
 
 gate_sizes() {
     local long
-    long=$(find . \( -name .git -o -name .blood -o -name target \) -prune -o -type f \( -name '*.blood' -o -name '*.sh' \) -print0 | xargs -0 wc -l | awk '$1 > 600 && $2 != "total"')
+    long=$(find . \( -name .git -o -name .blood -o -name target \) -prune -o -type f \( -name '*.blood' -o -name '*.sh' \) -print0 | xargs -0 wc -l | awk '$1 > 600 && $2 != "total"') || return
     [ -z "$long" ] || { printf 'longer than 600 lines:\n%s\n' "$long"; return 1; }
 }
 
 gate_symlinks() {
     local links
-    links=$(find . \( -name .git -o -name .blood -o -name target \) -prune -o -type l -print)
+    links=$(find . \( -name .git -o -name .blood -o -name target \) -prune -o -type l -print) || return
     [ -z "$links" ] || { printf 'symbolic links in repository:\n%s\n' "$links"; return 1; }
 }
 

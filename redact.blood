@@ -7,6 +7,7 @@ priv struct AcNode {
     priv max_len: u64 = 0u64
 }
 
+/// Decoded byte stream alongside each decoded byte's `[start, end)` span in the sanitized input so `%HH` / `+` matches map back to exact slices of `clean`.
 priv struct DecodedView {
     priv bytes: Vec<u8>
     priv starts: Vec<u64>
@@ -215,6 +216,7 @@ priv fn ac_scan_decoded(nodes: [AcNode], root_next: [u64], view: DecodedView, mu
     matched
 }
 
+/// Inserts both raw secrets (matching `%HH`-decoded views even when a secret contained controls) and sanitized secrets (matching `clean` after control stripping).
 priv fn populate_ac_secrets(mut nodes: Vec<AcNode>, mut root_next: Vec<u64>, secrets: [str], max_len: u64) -> bool from {} {
     let added = false
     for sec in secrets {
@@ -248,7 +250,7 @@ priv fn apply_redaction_mask(clean: str, diff: [i64]) -> str from {} {
             out.push_byte(clean.byte(i))
         }
     }
-    out.to_str() ?? clean.clone()
+    out.to_str() ?? std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn redact_text_with_flag(text: str, secrets: [str]) -> (str, bool) from {} {
@@ -264,6 +266,7 @@ priv fn redact_text_with_flag(text: str, secrets: [str]) -> (str, bool) from {} 
         return (clean, false)
     }
     ac_build_links(mut nodes, root_next.view_of())
+    // Difference array of length `clean.len() + 1` merges overlapping raw, `%HH`, and `+` matches in O(n) via prefix sum without re-scanning emitted `<secret>` markers.
     let diff: Vec<i64> = []
     for _ in 0u64..(clean.len() + 1u64) { diff.push(0i64) }
     let matched = ac_scan_raw(nodes.view_of(), root_next.view_of(), clean, mut diff)
@@ -286,7 +289,19 @@ priv fn redact_text(text: str, secrets: [str]) -> str from {} {
     redact_text_with_flag(text, secrets).0
 }
 
-/// Returns `true` if `text` contains any secret in `secrets` (raw, arbitrary percent-encoded, or form-encoded), even when the secret equals `"<secret>"`.
+priv fn raw_contains_any_secret(text: str, secrets: [str]) -> bool from {} {
+    for sec in secrets {
+        if !sec.is_empty() && text.contains(sec) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `text` contains any secret in `secrets` (raw, including stripped control/bidi bytes, arbitrary percent-encoded, or form-encoded), even when the secret equals `"<secret>"`.
 priv fn text_contains_secret(text: str, secrets: [str]) -> bool from {} {
+    if raw_contains_any_secret(text, secrets) {
+        return true
+    }
     redact_text_with_flag(text, secrets).1
 }

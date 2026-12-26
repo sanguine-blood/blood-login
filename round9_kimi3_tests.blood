@@ -1,0 +1,144 @@
+/// Regression tests for Kimi 3.1-Pro Round 3 review findings.
+namespace login
+
+priv layer RetryingMarkDeadBackend(newer: Token): StoreBackend needs { StoreBackend } {
+    fn load(account: str) -> Option<Token> fails { Error } { StoreBackend.load(account)? }
+    fn save(account: str, token: Token) fails { Error } { StoreBackend.save(account, token)? }
+    fn remove(account: str) -> bool fails { Error } { StoreBackend.remove(account)? }
+    fn list() -> Vec<AccountInfo> fails { Error } { StoreBackend.list()? }
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        // First invocation sees the old record (`expected`), then backend retries with `newer` (which keeps the same refresh token).
+        let old = StoreBackend.load(account)?
+        let _ = change(old)
+        StoreBackend.save(account, newer)?
+        StoreBackend.update(account, change)?
+    }
+}
+
+test "CoordinatedStore.mark_dead_if_unchanged undoes provisional mark if backend retries update with newer token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+        let t1 = Token { access: Secret.new("old-a"), refresh: .Some(Secret.new("rt-shared")), expires: .Some(expired) }
+        let t2 = Token { access: Secret.new("new-b"), refresh: .Some(Secret.new("rt-shared")), expires: .Some(future) }
+        provide { MinimalCustomStore(), RetryingMarkDeadBackend(t2), CoordinatedStore() } {
+            Store.save("a", t1)?
+            let got = Store.mark_dead_if_unchanged("a", t1, Secret.new("rt-shared"), "invalid_grant")?
+            assert got is .Some(cur) && cur.access.reveal() == "new-b"
+            // Provisional mark from attempt 1 MUST have been rolled back when attempt 2 saw `t2 != t1`!
+            assert Store.is_refresh_dead("a", Secret.new("rt-shared"), token_commit_fingerprint(t1)) is .None
+        }
+    }
+}
+
+test "two concurrent listener-based Attempt.wait calls both complete promptly when HTTP callback arrives" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"dual-wait-tok\",\"token_type\":\"Bearer\"}" },
+        ]) { srv =>
+            let prov = Provider {
+                authorize_url: srv.url("/auth"),
+                token_url: srv.url("/token"),
+                client_id: "c1",
+                redirect: Redirect { host: .Ip, ports: [], path: "/cb" },
+            }
+            let a = Attempt.start(prov, BrowserOptions { timeout_ms: 60_000u64 })?
+            defer Attempt.close(move a)
+            let st = parse_query_val(a.url(), "state") ?? ""
+            let port = a.port()
+            let (r1, r2): (Result<Token, Error>, Result<Token, Error>) = scope {
+                let w1 = fork {
+                    try {
+                        with_timeout(std.time.millis(3_000)) { try a.wait() }
+                    } catch {
+                        std.tasks.Timeout {} => Result<Token, Error>.Err(Error.TimedOut { detail: "w1 hung" })
+                    }
+                }
+                let w2 = fork {
+                    try {
+                        with_timeout(std.time.millis(3_000)) { try a.wait() }
+                    } catch {
+                        std.tasks.Timeout {} => Result<Token, Error>.Err(Error.TimedOut { detail: "w2 hung" })
+                    }
+                }
+                let _ = try send_raw_http(port, "GET /cb?state=${st}&code=dual-code HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+                assert srv.wait_requests(1u64)
+                srv.release()
+                (std.tasks.Task.join_ok(move w1), std.tasks.Task.join_ok(move w2))
+            }
+            assert r1 is .Ok(t1) && t1.access.reveal() == "dual-wait-tok"
+            assert r2 is .Ok(t2) && t2.access.reveal() == "dual-wait-tok"
+            assert srv.request_count() == 1u64
+        }?
+    }
+}
+
+test "Authorized skips provider authorize_url on both open and execute_all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+        with_scripted_server([
+            json_reply(200u16, "{\"ok\":1}"),
+            json_reply(200u16, "{\"ok\":2}"),
+        ]) { srv =>
+            let prov = Provider {
+                authorize_url: srv.url("/oauth/authorize"),
+                token_url: srv.url("/oauth/token"),
+                client_id: "c1",
+            }
+            let orig = Origin.parse(srv.url(""))?
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("must-not-leak-authz"), expires: .Some(future) })?
+                provide { Authorized(AuthorizedConfig { provider: prov, account: "a", origins: [orig] }) } {
+                    let r1 = http.Client.get(srv.url("/oauth/authorize?client_id=c1"))?
+                    assert r1.status == 200u16
+                    let batch: Vec<http.ClientRequest> = [http.ClientRequest.get(srv.url("/oauth/authorize?x=1"))]
+                    let out = http.Client.execute_all(batch.view_of(), 1u64)
+                    assert out.len() == 1u64 && out[0] is .Ok(r2) && r2.status == 200u16
+                }
+            }
+            let reqs = srv.requests()
+            assert reqs.len() == 2u64
+            assert reqs[0].header("Authorization") is .None
+            assert reqs[1].header("Authorization") is .None
+        }?
+    }
+}
+
+test "device rejects control-only user_code, Origin.parse rejects fragments, and u64::MAX state generation fails closed" {
+    // 1. Control/bidi-only user_code sanitizes to empty and must fail with Error.Protocol.
+    let ctrl_only = "{\"device_code\":\"dc-1\",\"user_code\":\"\u{001b}\u{202E}\",\"verification_uri\":\"https://idp.example.test/dev\",\"expires_in\":60}"
+    assert (try parse_device_auth_response(200u16, ctrl_only, [], false)) is .Err(.Protocol { .. })
+
+    // 2. Origin.parse rejects URL fragments per README contract.
+    assert (try Origin.parse("https://api.example.test/v1#frag")) is .Err(.InvalidConfig { .. })
+
+    // 3. u64::MAX refresh state generation fails closed on read instead of overflowing on next write.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-maxgen-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+        let state_path = "${sp}.refresh-${account_lock_suffix("a")}.state"
+        let z64 = "0000000000000000000000000000000000000000000000000000000000000000"
+        std.sys.write_text(state_path, "18446744073709551615\n${z64}\n${z64}\n")?
+        provide { FileStore(sp) } {
+            assert (try Store.read_refresh_commit("a")) is .Err(.Store { path, .. }) && path == sp
+        }
+    }
+
+    // 4. Max-interval device response + slow_down saturates instead of trapping on overflow.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"dc-max\",\"user_code\":\"MAX1\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":1,\"interval\":9223372036854775807}"),
+            json_reply(400u16, "{\"error\":\"slow_down\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let res = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                try device(prov)
+            }
+            assert res == .Err(.Expired)
+        }?
+    }
+}

@@ -1,0 +1,135 @@
+/// Regression tests for Kimi 3.1-Pro Round 15 review findings.
+namespace login
+
+test "Attempt.start rejects explicit redirect ports and adjacent authorize_params spanning a provider secret" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Explicit redirect port matches a provider secret.
+        let prov_port = Provider {
+            authorize_url: "https://idp.example/auth",
+            token_url: "https://idp.example/token",
+            client_id: "app",
+            redirect: Redirect { host: .Ip, ports: [1455u16], path: "/cb" },
+            secret_token_params: [("pin", Secret.new("1455"))],
+        }
+        let rejected_port = match try Attempt.start(prov_port) {
+            .Ok(a) => { Attempt.close(move a); false }
+            .Err(.InvalidConfig { .. }) => true
+            .Err(_) => false
+        }
+        assert rejected_port
+
+        // 2. Secret spans adjacent authorize_params entries (`&a=b&x=y` contains `b&x=y`).
+        let prov_span = Provider {
+            authorize_url: "https://idp.example/auth",
+            token_url: "https://idp.example/token",
+            client_id: "app",
+            authorize_params: [("a", "b"), ("x", "y")],
+            secret_token_params: [("combo", Secret.new("b&x=y"))],
+        }
+        let rejected_span = match try Attempt.start(prov_span) {
+            .Ok(a) => { Attempt.close(move a); false }
+            .Err(.InvalidConfig { .. }) => true
+            .Err(_) => false
+        }
+        assert rejected_span
+    }
+}
+
+test "listener HTML success and error pages redact raw and percent-encoded provider secrets in app_name" {
+    let expect_raw = CallbackExpect {
+        host: .Ip,
+        port: 8080u16,
+        path: "/cb",
+        state: "st-good",
+        issuer: "",
+        require_iss: false,
+        app_name: "MyApp secret-app-77",
+        secrets: ["secret-app-77"],
+    }
+    let ok_head = "GET /cb?state=st-good&code=code-1 HTTP/1.1\r\nHost: 127.0.0.1:8080"
+    let ok_dec = evaluate_callback_request(ok_head, false, expect_raw)
+    assert ok_dec.outcome is .Some(.Ok(_))
+    assert !ok_dec.response.contains("secret-app-77")
+    assert ok_dec.response.contains("&lt;secret&gt;")
+
+    let err_head = "GET /wrong HTTP/1.1\r\nHost: 127.0.0.1:8080"
+    let err_dec = evaluate_callback_request(err_head, false, expect_raw)
+    assert !err_dec.response.contains("secret-app-77")
+    assert err_dec.response.contains("&lt;secret&gt;")
+
+    let expect_pct = CallbackExpect {
+        host: .Ip,
+        port: 8080u16,
+        path: "/cb",
+        state: "st-good",
+        issuer: "",
+        require_iss: false,
+        app_name: "MyApp secret%2Dapp%2D77",
+        secrets: ["secret-app-77"],
+    }
+    let pct_dec = evaluate_callback_request(ok_head, false, expect_pct)
+    assert !pct_dec.response.contains("secret-app-77")
+    assert !pct_dec.response.contains("secret%2Dapp%2D77")
+    assert pct_dec.response.contains("&lt;secret&gt;")
+}
+
+test "MemoryStore and FileStore list redact token secrets repeated in account names" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tok = Token {
+            access: Secret.new("tok-acc-secret-88"),
+            refresh: .Some(Secret.new("tok-rt-secret-88")),
+            scopes: ["read"],
+        }
+        provide { MemoryStore() } {
+            Store.save("acct-tok-acc-secret-88", tok)?
+            let items = Store.list()?
+            assert items.len() == 1u64
+            assert !items[0].name.contains("tok-acc-secret-88")
+            assert items[0].name.contains("<secret>")
+            assert !std.text.show(items[0]).contains("tok-acc-secret-88")
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-listred-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+        provide { FileStore(sp) } {
+            Store.save("acct-tok-rt-secret-88", tok)?
+            let items = Store.list()?
+            assert items.len() == 1u64
+            assert !items[0].name.contains("tok-rt-secret-88")
+            assert items[0].name.contains("<secret>")
+            assert !std.text.show(items[0]).contains("tok-rt-secret-88")
+        }
+    }
+}
+
+priv layer CancelOnLoadBackend(): StoreBackend needs { StoreBackend } {
+    fn load(_account: str) -> Option<Token> fails { Error } {
+        fail Error.Cancelled
+    }
+    fn save(account: str, token: Token) fails { Error } { StoreBackend.save(account, token)? }
+    fn remove(account: str) -> bool fails { Error } { StoreBackend.remove(account)? }
+    fn list() -> Vec<AccountInfo> fails { Error } { StoreBackend.list()? }
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        StoreBackend.update(account, change)?
+    }
+}
+
+test "logout still removes local record when initial Store.load returns Error.Cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            .Response { status: 200u16, headers: [], body: "" },
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            provide { MinimalCustomStore(), CancelOnLoadBackend(), CoordinatedStore() } {
+                Store.save("a", Token { access: Secret.new("acc-1"), refresh: .Some(Secret.new("rt-load-cancel")) })?
+                assert (try logout(prov, "a")) is .Err(.Cancelled)
+                // Verify directly via Store.list (since load is cancelled) that the record was actually removed!
+                assert Store.list()?.is_empty()
+            }
+            let reqs = srv.requests()
+            assert reqs.len() == 1u64
+            assert reqs[0].target == "/revoke" && reqs[0].form_param("token") == .Some("rt-load-cancel")
+        }?
+    }
+}

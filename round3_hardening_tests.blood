@@ -11,7 +11,7 @@ priv fn close_custom_shared(move s: std.sync.Shared<std.sync.Mutex<CustomStoreIn
     std.sync.Shared.release_mutex(move s)
 }
 
-priv layer InterleavingCustomStore(move state: std.sync.Shared<std.sync.Mutex<CustomStoreInner>>): Store {
+priv layer InterleavingCustomStore(move state: std.sync.Shared<std.sync.Mutex<CustomStoreInner>>): StoreBackend {
     defer close_custom_shared(move state)
 
     fn load(account: str) -> Option<Token> fails { Error } {
@@ -291,32 +291,37 @@ test "cross-process FileStore waiters consume committed short-lived and same-acc
 }
 
 test "CoordinatedStore executes mark_dead_if_unchanged atomically via update and strips Token.id" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
         let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
         let inner = std.sync.Shared.new_mutex(CustomStoreInner {})
         defer std.sync.Shared.release_mutex(move inner)
 
-        with_scripted_server([
-            json_reply(400u16, "{\"error\":\"invalid_grant\"}"),
-        ]) { srv =>
-            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
-            provide { InterleavingCustomStore(move inner.share()), CoordinatedStore() } {
-                let t1 = Token { access: Secret.new("t1"), refresh: .Some(Secret.new("rt-shared")), id: .Some(Secret.new("id-must-strip")), expires: .Some(expired) }
-                let t2 = Token { access: Secret.new("t2-new"), refresh: .Some(Secret.new("rt-shared")), expires: .Some(future) }
-                Store.save("a", t1)?
-                let _ = Store.update("a", { _ => .Save { token: t1.clone() } })?
-                assert !inner.with_mutex { mut st => st.saw_non_none_id }
+        provide { InterleavingCustomStore(move inner.share()), CoordinatedStore() } {
+            let t1 = Token { access: Secret.new("t1"), refresh: .Some(Secret.new("rt-shared")), id: .Some(Secret.new("id-must-strip")), expires: .Some(expired) }
+            let t2 = Token { access: Secret.new("t2-new"), refresh: .Some(Secret.new("rt-shared")), expires: .Some(future) }
+            Store.save("a", t1)?
+            let _ = Store.update("a", { _ => .Save { token: t1.clone() } })?
+            assert !inner.with_mutex { mut st => st.saw_non_none_id }
 
-                let t1_stored = Token { id: .None, ..t1.clone() }
-                inner.with_mutex { mut st => st.inject_on_load = .Some(("a", t2.clone())) }
-                let m_res = Store.mark_dead_if_unchanged("a", t1_stored, Secret.new("rt-shared"), "invalid_grant")?
-                assert m_res is .Some(got) && got.access.reveal() == "t1"
-                let load_was_bypassed = inner.with_mutex { mut st => st.inject_on_load is .Some(_) }
-                assert load_was_bypassed
-                let _ = prov
-            }
-        }?
+            // Matching case: bypasses load(), marks rt-shared dead atomically inside update().
+            let t1_stored = Token { id: .None, ..t1.clone() }
+            let t1_fp = token_commit_fingerprint(t1_stored)
+            let t2_fp = token_commit_fingerprint(t2)
+            inner.with_mutex { mut st => st.inject_on_load = .Some(("a", t2.clone())) }
+            let m_res = Store.mark_dead_if_unchanged("a", t1_stored, Secret.new("rt-shared"), "invalid_grant")?
+            assert m_res is .Some(got) && got.access.reveal() == "t1"
+            assert Store.is_refresh_dead("a", Secret.new("rt-shared"), t1_fp) == .Some("invalid_grant")
+            let load_was_bypassed = inner.with_mutex { mut st => st.inject_on_load is .Some(_) }
+            assert load_was_bypassed
+
+            // Mismatched case: after a newer token replaces t1, mark_dead_if_unchanged returns t2 and does NOT mark rt-shared dead.
+            Store.save("a", t2)?
+            assert Store.is_refresh_dead("a", Secret.new("rt-shared"), t1_fp) is .None
+            let m2 = Store.mark_dead_if_unchanged("a", t1_stored, Secret.new("rt-shared"), "invalid_grant")?
+            assert m2 is .Some(got2) && got2.access.reveal() == "t2-new"
+            assert Store.is_refresh_dead("a", Secret.new("rt-shared"), t2_fp) is .None
+        }
     }
 }
 
@@ -381,10 +386,13 @@ test "duplicate error/code keys, FileStore write validation, Origin/AuthorizedCo
                 defer unlock_and_close(move hold_fd)
                 std.sys.Fs.lock(hold_fd, .Exclusive)?
                 let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+                let inner_res = std.sync.Mutex.new<Option<Result<(), Error>>>(.None)
+                defer { let _ = std.sync.Mutex.into_inner(move inner_res) }
                 let t0 = std.sync.wait_clock_ns()
                 let timed_out = try {
                     with_timeout(std.time.millis(50)) {
-                        let _ = try logout(prov, "x")
+                        let r = try logout(prov, "x")
+                        record_unit_res(inner_res, move r)
                         false
                     }
                 } catch {
@@ -392,7 +400,8 @@ test "duplicate error/code keys, FileStore write validation, Origin/AuthorizedCo
                 }
                 srv.release()
                 let elapsed_ms = (std.sync.wait_clock_ns() - t0) / 1_000_000u64
-                assert timed_out && elapsed_ms < 1_500u64
+                assert timed_out && elapsed_ms >= 450u64 && elapsed_ms < 2_500u64
+                assert inner_res.with { mut o => o is .Some(.Err(.TimedOut { .. })) }
             }
         }?
     }
@@ -518,7 +527,8 @@ test "nested duplicate error.code classifies LoginNeeded and token_commit_finger
         replaced_hash: secret_sha256_hex(Secret.new("same")),
         new_hash: token_commit_fingerprint(t_ref),
     }
-    assert !peer_commit_matches(commit, 0u64, t_sign, .Refused { access: Secret.new("same") })
+    assert !peer_commit_matches(commit, .Some(0u64), t_sign, .Refused { access: Secret.new("same") })
+    assert !peer_commit_matches(commit, .None, t_ref, .Proactive)
     assert token_commit_fingerprint(Token { access: Secret.new("a\nb"), refresh: .Some(Secret.new("c")) })
         != token_commit_fingerprint(Token { access: Secret.new("a"), refresh: .Some(Secret.new("b\nc")) })
     assert token_commit_fingerprint(Token { access: Secret.new("x"), scopes: ["a", "b"] })

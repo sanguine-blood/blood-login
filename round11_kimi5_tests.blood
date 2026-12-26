@@ -1,0 +1,163 @@
+/// Regression tests for Kimi 3.1-Pro Round 5 review findings.
+namespace login
+
+test "refresh CAS loss to concurrent sign-in revokes discarded rotated refresh token only when target differs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+
+        // 1. Concurrent sign-in saves RT3 != RT2: discarded RT2 MUST be best-effort revoked.
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"acc-lost\",\"refresh_token\":\"rt-orphaned-2\",\"expires_in\":3600}" },
+            .Response { status: 200u16, headers: [], body: "" },
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("acc-1"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                scope {
+                    let ref_task = fork { try token(prov, "a") }
+                    assert srv.wait_requests(1u64)
+                    let saved_ok = (try Store.save("a", Token { access: Secret.new("acc-signin-3"), refresh: .Some(Secret.new("rt-signin-3")), expires: .Some(future) })) is .Ok(_)
+                    srv.release()
+                    let res = std.tasks.Task.join_ok(move ref_task)
+                    assert saved_ok
+                    assert res is .Ok(tok) && tok.access.reveal() == "acc-signin-3"
+                }
+                let reqs = srv.requests()
+                assert reqs.len() == 2u64
+                assert reqs[1].target == "/revoke" && reqs[1].form_param("token") == .Some("rt-orphaned-2")
+            }
+        }?
+
+        // 2. Concurrent sign-in keeps the SAME RT2: must NOT revoke RT2.
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"acc-lost\",\"refresh_token\":\"rt-same-2\",\"expires_in\":3600}" },
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("acc-1"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                scope {
+                    let ref_task = fork { try token(prov, "a") }
+                    assert srv.wait_requests(1u64)
+                    let saved_ok = (try Store.save("a", Token { access: Secret.new("acc-signin-same"), refresh: .Some(Secret.new("rt-same-2")), expires: .Some(future) })) is .Ok(_)
+                    srv.release()
+                    let res = std.tasks.Task.join_ok(move ref_task)
+                    assert saved_ok
+                    assert res is .Ok(tok) && tok.access.reveal() == "acc-signin-same"
+                }
+                assert srv.request_count() == 1u64
+            }
+        }?
+    }
+}
+
+test "cancelled logout revokes concurrently rotated refresh token captured by shielded removal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-cancrev2-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+
+        with_scripted_server([
+            // 1. Initial logout /revoke of RT1 hangs until cancelled.
+            .Hang,
+            // 2. Concurrent refresh rotates RT1 -> RT2 while logout is blocked on /revoke.
+            json_reply(200u16, "{\"access_token\":\"acc-rot-2\",\"refresh_token\":\"rt-rot-2\",\"expires_in\":3600}"),
+            // 3. Shielded removal captures RT2 != RT1 and bounded shielded revocation revokes RT2!
+            .Response { status: 200u16, headers: [], body: "" },
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            provide { FileStore(sp) } {
+                Store.save("a", Token { access: Secret.new("acc-1"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                let inner = std.sync.Mutex.new<Option<Result<(), Error>>>(.None)
+                defer { let _ = std.sync.Mutex.into_inner(move inner) }
+                scope {
+                    let lo_task = fork {
+                        let r = try logout(prov, "a")
+                        record_unit_res(inner, move r)
+                    }
+                    assert srv.wait_requests(1u64)
+                    let refreshed = try token(prov, "a")
+                    assert refreshed is .Ok(t) && t.access.reveal() == "acc-rot-2"
+                    std.tasks.Task.cancel(move lo_task)
+                    srv.release()
+                }
+                assert inner.with { mut o => o is .Some(.Err(.Cancelled)) }
+                assert Store.load("a")? is .None
+                let reqs = srv.requests()
+                assert reqs.len() == 3u64
+                assert reqs[2].target == "/revoke" && reqs[2].form_param("token") == .Some("rt-rot-2")
+            }
+        }?
+    }
+}
+
+test "dead-refresh cache is bound to token fingerprint so cross-process replacement with same rt is not blocked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-xdead-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+
+        with_scripted_server([
+            json_reply(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"old grant dead\"}"),
+            json_reply(200u16, "{\"access_token\":\"revived-after-xproc\",\"refresh_token\":\"rt-new\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(sp) } {
+                // Process A caches dead marker for (old-acc, rt-same).
+                Store.save("a", Token { access: Secret.new("old-acc"), refresh: .Some(Secret.new("rt-same")), expires: .Some(expired) })?
+                assert (try token(prov, "a")) is .Err(.LoginNeeded { account: "a", .. })
+                assert (try token(prov, "a")) is .Err(.LoginNeeded { account: "a", .. })
+                assert srv.request_count() == 1u64
+
+                // Separate FileStore instance (simulating Process B) replaces record on disk with a new access token and the same rt-same.
+                provide { FileStore(sp) } {
+                    Store.save("a", Token { access: Secret.new("reauthed-acc"), refresh: .Some(Secret.new("rt-same")), expires: .Some(expired) })?
+                }
+
+                // Process A MUST notice the stored record's fingerprint changed and contact the server instead of returning stale LoginNeeded!
+                let tok = token(prov, "a")?
+                assert tok.access.reveal() == "revived-after-xproc"
+                assert srv.request_count() == 2u64
+            }
+        }?
+    }
+}
+
+priv layer EmptyRefreshBackend(): StoreBackend {
+    fn load(account: str) -> Option<Token> fails { Error } {
+        if account == "empty-rt" {
+            let expired = try std.time.parse_rfc3339("2020-01-01T00:00:00Z")
+            match expired {
+                .Ok(ts) => .Some(Token { access: Secret.new("acc"), refresh: .Some(Secret.empty()), expires: .Some(ts) })
+                .Err(_) => .None
+            }
+        } else {
+            .None
+        }
+    }
+    fn save(_account: str, _token: Token) fails { Error } { () }
+    fn remove(_account: str) -> bool fails { Error } { false }
+    fn list() -> Vec<AccountInfo> fails { Error } { [] }
+    fn update(_account: str, _change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } { .None }
+}
+
+test "Some(Secret.empty()) refresh token is normalized to None on store save and rejected without HTTP by lead_refresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        provide { MemoryStore() } {
+            Store.save("a", Token { access: Secret.new("acc"), refresh: .Some(Secret.empty()) })?
+            assert Store.load("a")? is .Some(t) && t.refresh is .None
+        }
+
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"must-not-call\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { EmptyRefreshBackend(), CoordinatedStore() } {
+                assert (try token(prov, "empty-rt")) is .Err(.LoginNeeded { account: "empty-rt", .. })
+            }
+            assert srv.request_count() == 0u64
+        }?
+    }
+}

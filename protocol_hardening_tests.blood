@@ -70,12 +70,9 @@ test "callback listener rejects duplicate query params, strict HTTP/1.x violatio
         issuer: "https://issuer.example.test",
         app_name: "Demo",
     }
-    let bad_reqs: Vec<str> = [
-        // Duplicate state, code, iss.
+    let ignored_reqs: Vec<str> = [
+        // Duplicate state, malformed HTTP version, bare LF smuggling, space before colon, obs-fold, duplicate Host.
         "GET /cb?state=GOODSTATE&state=WRONG&code=c1 HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
-        "GET /cb?state=GOODSTATE&code=c1&code=c2 HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
-        "GET /cb?state=GOODSTATE&code=c1&iss=https%3A%2F%2Fissuer.example.test&iss=https%3A%2F%2Fevil.test HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
-        // Malformed HTTP version, bare LF smuggling, space before colon, obs-fold, reverse duplicate Host.
         "GET /cb?state=GOODSTATE&code=c1 HTTP/1.999\r\nHost: 127.0.0.1:9999\r\n\r\n",
         "GET /cb?state=GOODSTATE&code=c1 HTTP/1.1\nX-Smuggled: 1\r\nHost: 127.0.0.1:9999\r\n\r\n",
         "GET /cb?state=GOODSTATE&code=c1 HTTP/1.1\r\nHost : 127.0.0.1:9999\r\n\r\n",
@@ -84,9 +81,19 @@ test "callback listener rejects duplicate query params, strict HTTP/1.x violatio
         "GET /cb?state=GOODSTATE&code=c1 HTTP/1.1\r\nHost: evil.test\r\nHost: 127.0.0.1:9999\r\n\r\n",
         "GET /cb?state=GOODSTATE&code=c1 HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nHost: 127.0.0.1:9999\r\n\r\n",
     ]
-    for raw in bad_reqs {
+    for raw in ignored_reqs {
         let dec = evaluate_callback_request(raw, false, expect)
-        assert dec.outcome is .None || dec.outcome is .Some(.Err(.Protocol { .. }))
+        assert dec.outcome is .None
+        assert dec.response.starts_with("HTTP/1.1 400")
+    }
+    let protocol_err_reqs: Vec<str> = [
+        // Valid Host and unique matching state with duplicate code or duplicate iss MUST end the wait with Error.Protocol.
+        "GET /cb?state=GOODSTATE&code=c1&code=c2 HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        "GET /cb?state=GOODSTATE&code=c1&iss=https%3A%2F%2Fissuer.example.test&iss=https%3A%2F%2Fevil.test HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+    ]
+    for raw in protocol_err_reqs {
+        let dec = evaluate_callback_request(raw, false, expect)
+        assert dec.outcome is .Some(.Err(.Protocol { .. }))
         assert dec.response.starts_with("HTTP/1.1 400")
     }
 

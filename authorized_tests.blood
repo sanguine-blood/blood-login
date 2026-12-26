@@ -36,8 +36,8 @@ test "Authorized attaches token only to named origins and leaves caller Authoriz
                 }
                 let api_reqs = api_srv.requests()
                 assert api_reqs.len() == 2u64
-                assert api_reqs[0].header("Authorization") == .Some("Bearer tok-secret-origin")
-                assert api_reqs[1].header("Authorization") == .Some("Basic custom-xyz")
+                assert api_reqs[0].headers_all("Authorization") == ["Bearer tok-secret-origin"]
+                assert api_reqs[1].headers_all("Authorization") == ["Basic custom-xyz"]
                 let other_reqs = other_srv.requests()
                 assert other_reqs.len() == 1u64
                 assert other_reqs[0].header("Authorization") is .None
@@ -183,13 +183,19 @@ test "Authorized refreshes once and retries once on 401, and coalesces concurren
                 let allowed = Origin.parse(api_srv.url(""))?
                 provide { FileStore(store_path) } {
                     Store.save("conc", Token { access: Secret.new("conc-v1"), refresh: .Some(Secret.new("rt-c1")), expires: .Some(future) })?
-                    provide { Authorized(AuthorizedConfig { provider: prov, account: "conc", origins: [allowed] }) } {
+                    let lock_ch = std.sync.Channel.unbounded<()>()
+                    defer std.sync.Channel.release(move lock_ch)
+                    let join_ch = std.sync.Channel.unbounded<()>()
+                    defer std.sync.Channel.release(move join_ch)
+                    provide { SignalLockStore(move lock_ch.sink(), move join_ch.sink()), Authorized(AuthorizedConfig { provider: prov, account: "conc", origins: [allowed] }) } {
                         scope {
                             let tasks = Vec.new_linear<std.tasks.Task<Result<http.ClientResponse, http.ClientError>, std.tasks.NoError>>()
                             for _ in 0u64..3u64 {
                                 tasks.push_linear(fork { try http.Client.get(api_srv.url("/c")) })
                             }
+                            assert api_srv.wait_requests(3u64)
                             assert tok_srv.wait_requests(1u64)
+                            for _ in 0u64..2u64 { let _ = try join_ch.recv() }
                             tok_srv.release()
                             tasks.drain_with { move t =>
                                 let res = std.tasks.Task.join_ok(move t)

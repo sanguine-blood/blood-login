@@ -114,6 +114,7 @@ test "callback listener serves valid callback promptly behind 24 silent connecti
                     silents.push_linear(move c)
                 }
             }
+            assert silents.len() == 24u64
             let resp_res = try send_raw_http(port, "GET /cb?state=st-24&code=fast-behind-24 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
             let got = std.tasks.Task.join(move waiter)?
             assert resp_res is .Ok(resp) && resp.starts_with("HTTP/1.1 200")
@@ -257,6 +258,32 @@ test "device flow polls on live clock and non-divisor deadlines, fails immediate
     }
 }
 
+priv layer StaticEmptyKindBackend(): StoreBackend {
+    fn load(account: str) -> Option<Token> fails { Error } {
+        if account == "emptykind" { .Some(Token { access: Secret.new("tok-1"), kind: "" }) } else { .None }
+    }
+    fn save(_account: str, _token: Token) fails { Error } { () }
+    fn remove(_account: str) -> bool fails { Error } { false }
+    fn list() -> Vec<AccountInfo> fails { Error } { [] }
+    fn update(_account: str, _change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } { .None }
+}
+
+priv fn run_cancelled_attempt_wait_pair(
+    a: Attempt,
+    never_set: std.sync.WaitFlag,
+    wait_cancel: std.sync.WaitFlag,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let wt = fork { let _ = try a.wait() }
+        let watch = fork {
+            let _ = never_set.wait_cancel(.None)
+            wait_cancel.notify_all()
+        }
+        std.tasks.Task.join_ok(move wt)
+        std.tasks.Task.join_ok(move watch)
+    }
+}
+
 test "strict null/empty rejection, Attempt exchange shielding, bounded logout lock, and Authorized same-origin discovery" {
     let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
 
@@ -271,7 +298,7 @@ test "strict null/empty rejection, Attempt exchange shielding, bounded logout lo
     ] {
         assert (try parse_token_response(200u16, bad_tok, now, [])) is .Err(.Protocol { .. })
     }
-    assert (try parse_discovery_doc("https://a.test", "{\"issuer\":\"https://a.test\",\"authorization_endpoint\":\"https://a.test/a\",\"token_endpoint\":\"https://a.test/t\",\"authorization_response_iss_parameter_supported\":null}")) is .Err(.Protocol { .. })
+    assert (try parse_discovery_doc("https://a.test", "{\"issuer\":\"https://a.test\",\"authorization_endpoint\":\"https://a.test/a\",\"token_endpoint\":\"https://a.test/t\",\"authorization_response_iss_parameter_supported\":null}", false)) is .Err(.Protocol { .. })
 
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
         let tmp = std.r#test.TempDir.with_prefix("blood-login-r2-")?
@@ -289,12 +316,14 @@ test "strict null/empty rejection, Attempt exchange shielding, bounded logout lo
             }
         }
 
-        // Empty in-memory Token.kind rejected by Authorized.
+        // Empty Token.kind rejected by MemoryStore on save and by Authorized when returned by a custom backend.
         with_scripted_server([json_reply(200u16, "{}")]) { api_srv =>
             let prov = Provider { token_url: api_srv.url("/token"), client_id: "c1" }
             let orig = Origin.parse(api_srv.url(""))?
             provide { MemoryStore() } {
-                Store.save("emptykind", Token { access: Secret.new("tok-1"), kind: "" })?
+                assert (try Store.save("emptykind", Token { access: Secret.new("tok-1"), kind: "" })) is .Err(.Store { .. })
+            }
+            provide { StaticEmptyKindBackend(), CoordinatedStore() } {
                 provide { Authorized(AuthorizedConfig { provider: prov, account: "emptykind", origins: [orig] }) } {
                     assert (try http.Client.get(api_srv.url("/x"))) is .Err(.Request { .. })
                 }
@@ -341,27 +370,30 @@ test "strict null/empty rejection, Attempt exchange shielding, bounded logout lo
             let port = a.port()
             let uri = a.redirect_uri()
             let r_redeem: Result<Token, Error> = scope {
+                let never_set = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move never_set)
                 let wait_cancel = std.sync.WaitFlag.new()
                 defer std.sync.WaitFlag.close(move wait_cancel)
                 let w_task = fork {
                     let _ = try {
                         with_timeout(std.time.millis(100)) {
-                            let _ = try a.wait()
+                            run_cancelled_attempt_wait_pair(a, never_set, wait_cancel)
                             false
                         }
                     } catch {
                         std.tasks.Timeout {} => true
                     }
-                    wait_cancel.notify_all()
                 }
                 let _ = try send_raw_http(port, "GET /cb?state=${st}&code=real-code HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
                 assert srv.wait_requests(1u64)
-                let _ = wait_cancel.wait_cancel(.Some(5_000_000_000u64))
+                assert wait_cancel.wait_cancel(.Some(5_000_000_000u64))
+                let red_task = fork { try a.redeem("${uri}?state=${st}&code=real-code") }
                 srv.release()
                 std.tasks.Task.join_ok(move w_task)
-                try a.redeem("${uri}?state=${st}&code=real-code")
+                std.tasks.Task.join_ok(move red_task)
             }
             assert r_redeem is .Ok(tok) && tok.access.reveal() == "shielded-code-tok"
+            assert srv.request_count() == 1u64
         }?
 
         // 4. Cancelled logout when FileStore <path>.lock is held returns promptly instead of hanging forever.
@@ -372,17 +404,21 @@ test "strict null/empty rejection, Attempt exchange shielding, bounded logout lo
             defer unlock_and_close(move hold_fd)
             std.sys.Fs.lock(hold_fd, .Exclusive)?
             let prov = Provider { token_url: "https://a.test/token", client_id: "c1" }
+            let inner_res = std.sync.Mutex.new<Option<Result<(), Error>>>(.None)
+            defer { let _ = std.sync.Mutex.into_inner(move inner_res) }
             let t0 = std.sync.wait_clock_ns()
             let timed_out = try {
                 with_timeout(std.time.millis(50)) {
-                    let _ = try logout(prov, "x")
+                    let r = try logout(prov, "x")
+                    record_unit_res(inner_res, move r)
                     false
                 }
             } catch {
                 std.tasks.Timeout {} => true
             }
             let elapsed_ms = (std.sync.wait_clock_ns() - t0) / 1_000_000u64
-            assert timed_out && elapsed_ms < 400u64
+            assert timed_out && elapsed_ms >= 450u64 && elapsed_ms < 2_500u64
+            assert inner_res.with { mut o => o is .Some(.Err(.TimedOut { .. })) }
         }
     }
 }

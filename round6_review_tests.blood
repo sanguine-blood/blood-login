@@ -1,0 +1,318 @@
+/// Regression tests for PR #1 review findings (TDD red-green verification).
+namespace login
+
+priv layer TransientUnreadableStateEpochStore(state_path: str): Store needs { Store, std.sys.Fs } {
+    fn load(account: str) -> Option<Token> fails { Error } { Store.load(account)? }
+    fn save(account: str, token: Token) fails { Error } { Store.save(account, token)? }
+    fn remove(account: str) -> bool fails { Error } { Store.remove(account)? }
+    fn list() -> Vec<AccountInfo> fails { Error } { Store.list()? }
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } { Store.update(account, change)? }
+    fn check_writable() fails { Error } { Store.check_writable()? }
+    fn lock_refresh(account: str) -> u64 fails { Error } { Store.lock_refresh(account)? }
+    fn unlock_refresh(handle: u64) { Store.unlock_refresh(handle) }
+    fn refresh_join(account: str, move sink: std.sync.Sink<FlightResult>) -> u64 { Store.refresh_join(account, move sink) }
+    fn refresh_finish(flight_id: u64, outcome: FlightResult) { Store.refresh_finish(flight_id, outcome) }
+    fn is_refresh_dead(account: str, rt: Secret, tok_fp: str) -> Option<str> { Store.is_refresh_dead(account, rt, tok_fp) }
+    fn mark_refresh_dead(account: str, rt: Secret, tok_fp: str, reason: str) { Store.mark_refresh_dead(account, rt, tok_fp, reason) }
+    fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
+        Store.mark_dead_if_unchanged(account, expected, rt, reason)?
+    }
+    fn refresh_epoch(account: str) -> Option<u64> {
+        let fd_res = try std.sys.Fs.open(state_path, .ReadNonBlockNoFollow)
+        if move fd_res is .Ok(fd) {
+            std.sys.set_file_mode(fd, 0o000u32) ?? ()
+            let ep = Store.refresh_epoch(account)
+            std.sys.set_file_mode(fd, 0o600u32) ?? ()
+            std.sys.Fs.close_quiet(move fd)
+            return ep
+        }
+        Store.refresh_epoch(account)
+    }
+    fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) fails { Error } {
+        Store.record_refresh_commit(account, replaced_hash, new_hash)?
+    }
+    fn read_refresh_commit(account: str) -> RefreshCommit fails { Error } { Store.read_refresh_commit(account)? }
+}
+
+test "unreadable state file during refresh_epoch never returns stale expired token as peer commit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-ep-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let state_path = "${sp}.refresh-${account_lock_suffix("a")}.state"
+
+        with_scripted_server([
+            // First refresh commits a short-lived token (within 60s leeway) and writes gen=1 to .state.
+            json_reply(200u16, "{\"access_token\":\"short-v1\",\"refresh_token\":\"rt-2\",\"expires_in\":30}"),
+            // Second refresh MUST happen because refresh_epoch could not read .state.
+            json_reply(200u16, "{\"access_token\":\"fresh-v2\",\"refresh_token\":\"rt-3\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(sp) } {
+                Store.save("a", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                let t1 = token(prov, "a")?
+                assert t1.access.reveal() == "short-v1"
+                // Skip only if running as root where mode 0000 is still readable.
+                let fd = std.sys.Fs.open(state_path, .ReadNonBlockNoFollow)?
+                let unreadable = {
+                    defer {
+                        std.sys.set_file_mode(fd, 0o600u32) ?? ()
+                        std.sys.Fs.close_quiet(move fd)
+                    }
+                    std.sys.set_file_mode(fd, 0o000u32)?
+                    (try std.sys.Fs.read_regular_bounded_nofollow(state_path, 512u64)) is .Err(_)
+                }
+                let commit_now = Store.read_refresh_commit("a")?
+                let cur_now = Store.load("a")?
+                assert commit_now.gen == 1u64
+                assert cur_now is .Some(cn) && commit_now.new_hash == token_commit_fingerprint(cn)
+                assert unreadable
+                if unreadable {
+                    provide { TransientUnreadableStateEpochStore(state_path) } {
+                        let c_in = Store.read_refresh_commit("a")?
+                        assert c_in.gen == 1u64
+                        let t2 = token(prov, "a")?
+                        assert t2.access.reveal() == "fresh-v2"
+                    }
+                    assert srv.request_count() == 2u64
+                }
+            }
+        }?
+    }
+}
+
+test "space-containing secrets echoed in scope are redacted before splitting" {
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    let sec = "my secret key"
+    let tok = parse_token_response(
+        200u16,
+        "{\"access_token\":\"acc-ok\",\"token_type\":\"Bearer\",\"scope\":\"openid my secret key profile\"}",
+        now,
+        [sec],
+    )?
+    let shown = std.text.show(tok)
+    assert !shown.contains("my") && !shown.contains("key") && !tok.scopes.contains("secret")
+    assert shown.contains("<secret>")
+}
+
+test "remote https discovery and device endpoints reject loopback http downgrade and non-string optional URLs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Remote https issuer returning loopback http authorization_endpoint must be rejected.
+        let disc_downgrade = "{\"issuer\":\"https://idp.example.test\",\"authorization_endpoint\":\"http://127.0.0.1:8080/evil\",\"token_endpoint\":\"https://idp.example.test/token\"}"
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            http.ClientStubCtrl.on_get("/.well-known/oauth-authorization-server", 200u16, disc_downgrade)
+            assert (try discover("https://idp.example.test")) is .Err(.Protocol { .. })
+        }
+
+        // 2. Non-string optional discovery URL field must fail with Error.Protocol.
+        let disc_bad_type = "{\"issuer\":\"https://idp.example.test\",\"authorization_endpoint\":\"https://idp.example.test/auth\",\"token_endpoint\":\"https://idp.example.test/token\",\"revocation_endpoint\":123}"
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            http.ClientStubCtrl.on_get("/.well-known/oauth-authorization-server", 200u16, disc_bad_type)
+            assert (try discover("https://idp.example.test")) is .Err(.Protocol { .. })
+        }
+
+        // 3. Remote https device_url returning loopback http verification_uri must be rejected.
+        let dev_downgrade = "{\"device_code\":\"dc-1\",\"user_code\":\"ABCD\",\"verification_uri\":\"http://127.0.0.1:8080/verify\",\"expires_in\":60,\"interval\":5}"
+        let log = std.sync.Shared.new_mutex(PromptLog {})
+        defer std.sync.Shared.release_mutex(move log)
+        provide { std.sys.Clock.Test, RecordingPrompt(move log.share()), http.Client.Stub(http.ClientStubConfig {}) } {
+            http.ClientStubCtrl.on_post("/device", 200u16, dev_downgrade)
+            let prov = Provider { token_url: "https://idp.example.test/token", device_url: "https://idp.example.test/device", client_id: "c1" }
+            assert (try device(prov)) is .Err(.Protocol { .. })
+        }
+
+        // 4. Non-string verification_uri_complete must fail with Error.Protocol.
+        let dev_bad_type = "{\"device_code\":\"dc-1\",\"user_code\":\"ABCD\",\"verification_uri\":\"https://idp.example.test/verify\",\"verification_uri_complete\":123,\"expires_in\":60,\"interval\":5}"
+        provide { std.sys.Clock.Test, RecordingPrompt(move log.share()), http.Client.Stub(http.ClientStubConfig {}) } {
+            http.ClientStubCtrl.on_post("/device", 200u16, dev_bad_type)
+            let prov = Provider { token_url: "https://idp.example.test/token", device_url: "https://idp.example.test/device", client_id: "c1" }
+            assert (try device(prov)) is .Err(.Protocol { .. })
+        }
+    }
+}
+
+test "logout validates revoke_url and client_id upfront without deleting local credentials" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        provide { MemoryStore() } {
+            let bad_prov = Provider { token_url: "https://a.test/token", revoke_url: "http://evil.example.test/revoke", client_id: "c1" }
+            assert (try logout(bad_prov, "absent")) is .Err(.InvalidConfig { .. })
+
+            Store.save("acct", Token { access: Secret.new("keep-me") })?
+            assert (try logout(bad_prov, "acct")) is .Err(.InvalidConfig { .. })
+            assert Store.load("acct")? is .Some(t) && t.access.reveal() == "keep-me"
+
+            let empty_cid = Provider { token_url: "https://a.test/token", revoke_url: "https://a.test/revoke", client_id: "" }
+            assert (try logout(empty_cid, "acct")) is .Err(.InvalidConfig { .. })
+            assert Store.load("acct")? is .Some(t) && t.access.reveal() == "keep-me"
+        }
+    }
+}
+
+test "Attempt.redeem in already-cancelled scope does not send token exchange POST" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"must-not-issue\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider {
+                authorize_url: srv.url("/auth"),
+                token_url: srv.url("/token"),
+                client_id: "c1",
+                redirect: Redirect { host: .Ip, ports: [], path: "/cb" },
+            }
+            let a = Attempt.start(prov)?
+            defer Attempt.close(move a)
+            let st = parse_query_val(a.url(), "state") ?? ""
+            let cb_url = "${a.redirect_uri()}?state=${st}&code=one-shot-code"
+            let got_res = std.sync.Mutex.new<Option<Result<Token, Error>>>(.None)
+            defer { let _ = std.sync.Mutex.into_inner(move got_res) }
+            let never_set = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move never_set)
+            let _ = try {
+                with_timeout(std.time.millis(15)) {
+                    let _ = never_set.wait_cancel(.None)
+                    let r = try a.redeem(cb_url)
+                    record_token_res(got_res, move r)
+                    false
+                }
+            } catch {
+                std.tasks.Timeout {} => true
+            }
+            assert srv.request_count() == 0u64
+            assert got_res.with { mut o => o is .Some(.Err(.Cancelled)) }
+        }?
+    }
+}
+
+test "Attempt.start and token reject reserved token_params upfront, and MemoryStore validates storable tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let bad_prov = Provider {
+            authorize_url: "https://a.test/auth",
+            token_url: "https://a.test/token",
+            client_id: "c1",
+            token_params: [("grant_type", "evil")],
+        }
+        match move (try Attempt.start(bad_prov)) {
+            .Ok(a) => { Attempt.close(move a); assert false }
+            .Err(.InvalidConfig { .. }) => ()
+            .Err(_) => assert false
+        }
+
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+        provide { MemoryStore() } {
+            Store.save("acct", Token { access: Secret.new("good-tok"), expires: .Some(future) })?
+            assert (try token(bad_prov, "acct")) is .Err(.InvalidConfig { .. })
+
+            assert (try Store.save("e1", Token { access: Secret.empty() })) is .Err(.Store { .. })
+            assert (try Store.save("e2", Token { access: Secret.new("x"), kind: "DPoP" })) is .Err(.Store { .. })
+            Store.save("norm", Token { access: Secret.new("x"), kind: "bearer" })?
+            assert Store.load("norm")? is .Some(t) && t.kind == "Bearer"
+        }
+    }
+}
+
+test "callback_wait saturates huge timeout_ms, Origin.parse rejects unsafe chars, and Provider/Redirect Show sanitizes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = callback_bind(Redirect { host: .Ip, ports: [], path: "/cb" })?
+        defer callback_close(move l)
+        let wake = std.sync.Channel.unbounded<Result<Secret, Error>>()
+        defer std.sync.Channel.release(move wake)
+        let _ = wake.try_send(.Ok(Secret.new("fast-code")))
+        let code = callback_wait(l, "st", "", "App", 18_446_744_073_710u64, wake)?
+        assert code.reveal() == "fast-code"
+    }
+
+    assert (try Origin.parse("https://api.example.test/\u{202E}bad")) is .Err(.InvalidConfig { .. })
+
+    let p = Provider { token_url: "https://a.test/t", client_id: "cid\u{001b}[31m\u{202E}" }
+    let ps = std.text.show(p)
+    assert !ps.contains("\u{001b}") && !ps.contains("\u{202E}")
+    let r = Redirect { host: .Ip, ports: [], path: "/cb\u{001b}[31m\u{202E}" }
+    let rs = std.text.show(r)
+    assert !rs.contains("\u{001b}") && !rs.contains("\u{202E}")
+}
+
+test "coverage: corrupt regular state files, renew_with, Origin accessors, Browser.System safety, discover non-404, and Authorized batch failure" {
+    // 1. Origin accessors and canonical Eq.
+    let o1 = Origin.parse("HTTPS://API.EXAMPLE.TEST:443/v1")?
+    let o2 = Origin.parse("https://api.example.test/v2")?
+    assert o1 == o2 && o1.scheme() == "https" && o1.host() == "api.example.test" && o1.port() == 443u16
+    assert (try Origin.parse("")) is .Err(.InvalidConfig { .. })
+    assert (try Origin.parse("not-a-url")) is .Err(.InvalidConfig { .. })
+
+    // 2. Browser.System command builder rejects non-http(s) schemes and control chars.
+    assert browser_command_for(.MacOs, "javascript:alert(1)") is .None
+    assert browser_command_for(.Linux, "file:///etc/passwd") is .None
+    assert browser_command_for(.MacOs, "https://a.test/auth\n--evil") is .None
+    assert browser_command_for(.MacOs, "https://a.test/auth") is .Some(_)
+
+    // 3. authz_error_to_client maps Cancelled and TimedOut accurately.
+    let sample_req = http.ClientRequest.get("https://api.example.test/x")
+    assert authz_error_to_client(sample_req, Error.Cancelled, [], false) is .Request { kind: .Cancelled, .. }
+    assert authz_error_to_client(sample_req, Error.TimedOut { detail: "slow" }, [], false) is .Request { kind: .Timeout { phase: .Total }, .. }
+
+    // 4. Corrupt regular .state files fail with Error.Store, nested 0700 dirs work, and renew_with / discover non-404 / Authorized batch errors work.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-cov-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let nested = tmp.join("a/b/c/tokens.json")?
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let state_path = "${nested}.refresh-${account_lock_suffix("a")}.state"
+
+        provide { FileStore(nested) } {
+            Store.save("a", Token { access: Secret.new("t1"), refresh: .Some(Secret.new("rt1")), expires: .Some(expired) })?
+            let z64 = "0000000000000000000000000000000000000000000000000000000000000000"
+            for bad_state in ["1\nonlytwo", "notanumber\n${z64}\n${z64}\n", "1\nshort\nshort\n"] {
+                std.sys.write_text(state_path, bad_state)?
+                assert (try Store.read_refresh_commit("a")) is .Err(.Store { path, .. }) && path == nested
+            }
+            std.sys.Fs.remove(state_path)?
+        }
+
+        // renew_with times out on hanging server.
+        with_scripted_server([.Hang]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt1")) })?
+                assert (try renew_with(prov, "a", Secret.new("old"), 50u64)) is .Err(.TimedOut { .. })
+            }
+            srv.release()
+        }?
+
+        // discover does NOT fall back to OIDC on HTTP 500, and accepts device-only discovery docs.
+        with_scripted_server([
+            .Response { status: 500u16, headers: [], body: "boom" },
+        ]) { srv =>
+            assert (try discover(srv.url(""), 5_000u64)) is .Err(.Http { .. })
+            assert srv.request_count() == 1u64
+        }?
+        with_scripted_server([
+            json_reply(200u16, "{\"issuer\":\"__ISS__\",\"token_endpoint\":\"https://a.test/t\",\"device_authorization_endpoint\":\"https://a.test/d\"}"),
+        ]) { srv =>
+            let iss = srv.url("")
+            srv.state.with { mut st =>
+                if st.replies[0] is .Response { status, headers, body } {
+                    st.replies[0] = .Response { status, headers: headers.clone(), body: body.replace("__ISS__", iss) }
+                }
+            }
+            let doc = discover(iss)?
+            assert doc.authorize_url.is_empty() && doc.device_url == "https://a.test/d"
+        }?
+
+        // Authorized.execute_all keeps non-auth requests succeeding even when token_with fails for auth origins.
+        with_scripted_server([json_reply(200u16, "{\"pub\":true}")]) { pub_srv =>
+            let prov = Provider { token_url: "https://auth.example.test/token", client_id: "c1" }
+            let orig = Origin.parse("https://api.example.test")?
+            provide { MemoryStore(), Authorized(AuthorizedConfig { provider: prov, account: "missing", origins: [orig] }) } {
+                let batch: Vec<http.ClientRequest> = [
+                    http.ClientRequest.get("https://api.example.test/me"),
+                    http.ClientRequest.get(pub_srv.url("/public")),
+                ]
+                let out = http.Client.execute_all(batch.view_of(), 2u64)
+                assert out.len() == 2u64
+                assert out[0] is .Err(.Request { .. })
+                assert out[1] is .Ok(r) && r.status == 200u16
+            }
+        }?
+    }
+}

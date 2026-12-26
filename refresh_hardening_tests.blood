@@ -29,12 +29,12 @@ priv layer SignalLockStore(
         id
     }
     fn refresh_finish(flight_id: u64, outcome: FlightResult) { Store.refresh_finish(flight_id, outcome) }
-    fn is_refresh_dead(account: str, rt: Secret) -> Option<str> { Store.is_refresh_dead(account, rt) }
-    fn mark_refresh_dead(account: str, rt: Secret, reason: str) { Store.mark_refresh_dead(account, rt, reason) }
+    fn is_refresh_dead(account: str, rt: Secret, tok_fp: str) -> Option<str> { Store.is_refresh_dead(account, rt, tok_fp) }
+    fn mark_refresh_dead(account: str, rt: Secret, tok_fp: str, reason: str) { Store.mark_refresh_dead(account, rt, tok_fp, reason) }
     fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
         Store.mark_dead_if_unchanged(account, expected, rt, reason)?
     }
-    fn refresh_epoch(account: str) -> u64 { Store.refresh_epoch(account) }
+    fn refresh_epoch(account: str) -> Option<u64> { Store.refresh_epoch(account) }
     fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) fails { Error } {
         Store.record_refresh_commit(account, replaced_hash, new_hash)?
     }
@@ -260,7 +260,7 @@ test "Store.check_writable fires with existing refresh lock without mutating 040
     }
 }
 
-priv layer MinimalCustomStore(): Store {
+priv layer MinimalCustomStore(): StoreBackend {
     let state: std.sync.Mutex<MemStoreState> = std.sync.Mutex.new(MemStoreState {})
     defer close_mem_store(move state)
 
@@ -324,12 +324,12 @@ priv layer FailingUpdateStore(): Store needs { Store } {
     fn unlock_refresh(handle: u64) { Store.unlock_refresh(handle) }
     fn refresh_join(account: str, move sink: std.sync.Sink<FlightResult>) -> u64 { Store.refresh_join(account, move sink) }
     fn refresh_finish(flight_id: u64, outcome: FlightResult) { Store.refresh_finish(flight_id, outcome) }
-    fn is_refresh_dead(account: str, rt: Secret) -> Option<str> { Store.is_refresh_dead(account, rt) }
-    fn mark_refresh_dead(account: str, rt: Secret, reason: str) { Store.mark_refresh_dead(account, rt, reason) }
+    fn is_refresh_dead(account: str, rt: Secret, tok_fp: str) -> Option<str> { Store.is_refresh_dead(account, rt, tok_fp) }
+    fn mark_refresh_dead(account: str, rt: Secret, tok_fp: str, reason: str) { Store.mark_refresh_dead(account, rt, tok_fp, reason) }
     fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
         Store.mark_dead_if_unchanged(account, expected, rt, reason)?
     }
-    fn refresh_epoch(account: str) -> u64 { Store.refresh_epoch(account) }
+    fn refresh_epoch(account: str) -> Option<u64> { Store.refresh_epoch(account) }
     fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) fails { Error } {
         Store.record_refresh_commit(account, replaced_hash, new_hash)?
     }
@@ -360,37 +360,62 @@ test "MemoryStore and CoordinatedStore provide single-flight coalescing, and wri
             }
         }?
 
-        // CoordinatedStore wraps a 5-method custom Store with single-flight coalescing, failure sharing, and dead-rt tracking.
+        // CoordinatedStore wraps a 5-method custom StoreBackend with single-flight coalescing, failure sharing, and dead-rt tracking.
         with_scripted_server([
             .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"coord-new\",\"refresh_token\":\"rt-c2\",\"expires_in\":3600}" },
+            .Held { status: 503u16, headers: [], body: "down" },
             json_reply(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"token revoked\"}"),
             json_reply(200u16, "{\"access_token\":\"coord-revived\",\"refresh_token\":\"rt-c4\",\"expires_in\":3600}"),
         ]) { srv =>
             let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            let lock_ch = std.sync.Channel.unbounded<()>()
+            defer std.sync.Channel.release(move lock_ch)
+            let join_ch = std.sync.Channel.unbounded<()>()
+            defer std.sync.Channel.release(move join_ch)
             provide { MinimalCustomStore(), CoordinatedStore() } {
-                Store.save("c", Token { access: Secret.new("c-old"), refresh: .Some(Secret.new("rt-c1")), expires: .Some(expired) })?
-                scope {
-                    let t1 = fork { try token(prov, "c") }
-                    let t2 = fork { try token(prov, "c") }
-                    let arrived = srv.wait_requests(1u64)
-                    srv.release()
-                    assert arrived
-                    assert std.tasks.Task.join_ok(move t1) is .Ok(a) && a.access.reveal() == "coord-new"
-                    assert std.tasks.Task.join_ok(move t2) is .Ok(b) && b.access.reveal() == "coord-new"
+                provide { SignalLockStore(move lock_ch.sink(), move join_ch.sink()) } {
+                    Store.save("c", Token { access: Secret.new("c-old"), refresh: .Some(Secret.new("rt-c1")), expires: .Some(expired) })?
+                    scope {
+                        let t1 = fork { try token(prov, "c") }
+                        let t2 = fork { try token(prov, "c") }
+                        let arrived = srv.wait_requests(1u64)
+                        let _ = try join_ch.recv()
+                        srv.release()
+                        assert arrived
+                        assert std.tasks.Task.join_ok(move t1) is .Ok(a) && a.access.reveal() == "coord-new"
+                        assert std.tasks.Task.join_ok(move t2) is .Ok(b) && b.access.reveal() == "coord-new"
+                    }
+                    assert srv.request_count() == 1u64
+                    // Concurrent failure sharing via CoordinatedStore.
+                    Store.save("f", Token { access: Secret.new("f-old"), refresh: .Some(Secret.new("rt-f1")), expires: .Some(expired) })?
+                    scope {
+                        let f1 = fork { try token(prov, "f") }
+                        let f2 = fork { try token(prov, "f") }
+                        let arrived = srv.wait_requests(2u64)
+                        let _ = try join_ch.recv()
+                        srv.release()
+                        assert arrived
+                        assert std.tasks.Task.join_ok(move f1) is .Err(.Http { .. })
+                        assert std.tasks.Task.join_ok(move f2) is .Err(.Http { .. })
+                    }
+                    assert srv.request_count() == 2u64
+                    // Dead-rt cached with description, then cleared on save.
+                    Store.save("d", Token { access: Secret.new("d-old"), refresh: .Some(Secret.new("rt-dead")), expires: .Some(expired) })?
+                    let d1 = try token(prov, "d")
+                    let d2 = try token(prov, "d")
+                    assert d1 is .Err(.LoginNeeded { account: "d", reason }) && reason.contains("token revoked")
+                    assert d2 == d1 && srv.request_count() == 3u64
+                    Store.save("d", Token { access: Secret.new("d-old2"), refresh: .Some(Secret.new("rt-dead")), expires: .Some(expired) })?
+                    assert token(prov, "d")?.access.reveal() == "coord-revived"
                 }
-                assert srv.request_count() == 1u64
-                // Dead-rt cached with description, then cleared on save.
-                Store.save("d", Token { access: Secret.new("d-old"), refresh: .Some(Secret.new("rt-dead")), expires: .Some(expired) })?
-                let d1 = try token(prov, "d")
-                let d2 = try token(prov, "d")
-                assert d1 is .Err(.LoginNeeded { account: "d", reason }) && reason.contains("token revoked")
-                assert d2 == d1 && srv.request_count() == 2u64
-                Store.save("d", Token { access: Secret.new("d-old2"), refresh: .Some(Secret.new("rt-dead")), expires: .Some(expired) })?
-                assert token(prov, "d")?.access.reveal() == "coord-revived"
             }
         }?
+    }
+}
 
-        // Crash / failure between token response and store commit leaves prior on-disk record intact.
+test "write failure after token response leaves prior on-disk record whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
         let tmp = std.r#test.TempDir.with_prefix("blood-login-midcrash-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let sp = tmp.join("auth.json")?

@@ -4,7 +4,7 @@ namespace login
 /// Default leeway before token expiry at which `token` refreshes proactively (60 seconds).
 pub const REFRESH_LEEWAY_SECS: i64 = 60i64
 
-/// Default timeout for token, device, and revocation requests (20 seconds).
+/// Default timeout for token, device, revocation, and discovery requests (20 seconds).
 pub const DEFAULT_TOKEN_TIMEOUT_MS: u64 = 20_000u64
 
 /// Maximum accepted response body from token, device, revocation, or discovery endpoints (1 MiB).
@@ -64,20 +64,35 @@ pub enum SecretIn {
 pub enum RedirectHost {
     /// Binds `127.0.0.1` and uses `http://127.0.0.1:<port><path>`.
     Ip,
-    /// Binds both `127.0.0.1` and `::1` and uses `http://localhost:<port><path>`.
+    /// Binds both `127.0.0.1` and `::1` and uses `http://localhost:<port><path>`, falling back to `127.0.0.1` only on IPv4-only hosts where IPv6 loopback is unavailable.
     Localhost,
 }
 
 /// Loopback redirect settings for the browser authorization code flow.
-@derive(std.Eq, std.Show)
+@derive(std.Eq)
 pub struct Redirect {
     pub host: RedirectHost = .Ip
     pub ports: Vec<u16> = []
     pub path: str = "/callback"
 }
 
+impl std.Show for Redirect {
+    fn show(r: Redirect, mut s: str) {
+        s.push("Redirect { host: ")
+        s.push(std.text.show(r.host))
+        s.push(", ports: [")
+        for i in 0u64..r.ports.len() {
+            if i > 0u64 { s.push(", ") }
+            std.text.push_u64(mut s, r.ports[i].to_u64())
+        }
+        s.push("], path: ")
+        s.push(sanitize_text(r.path))
+        s.push(" }")
+    }
+}
+
 /// OAuth 2.0 provider configuration.
-@derive(std.Eq, std.Show)
+@derive(std.Eq)
 pub struct Provider {
     pub authorize_url: str = ""
     pub token_url: str
@@ -91,8 +106,87 @@ pub struct Provider {
     pub redirect: Redirect = Redirect {}
     pub authorize_params: Vec<(str, str)> = []
     pub token_params: Vec<(str, str)> = []
+    pub secret_token_params: Vec<(str, Secret)> = []
     pub login_needed: Vec<str> = ["invalid_grant"]
     pub require_iss: bool = false
+}
+
+priv fn push_str_list(mut s: str, xs: [str]) from {} {
+    s.push("[")
+    for i in 0u64..xs.len() {
+        if i > 0u64 { s.push(", ") }
+        s.push(xs[i])
+    }
+    s.push("]")
+}
+
+priv fn push_pair_list(mut s: str, xs: [(str, str)]) from {} {
+    s.push("[")
+    for i in 0u64..xs.len() {
+        if i > 0u64 { s.push(", ") }
+        s.push("(")
+        s.push(xs[i].0)
+        s.push(", ")
+        s.push(xs[i].1)
+        s.push(")")
+    }
+    s.push("]")
+}
+
+priv fn push_redacted_secret_pair_list(mut s: str, xs: [(str, Secret)]) from {} {
+    s.push("[")
+    for i in 0u64..xs.len() {
+        if i > 0u64 { s.push(", ") }
+        s.push("(")
+        s.push(xs[i].0)
+        s.push(", <secret>)")
+    }
+    s.push("]")
+}
+
+priv fn show_provider_redacted(p: Provider) -> str from {} {
+    let raw = ""
+    defer std.text.zeroize(mut raw)
+    raw.push("Provider { authorize_url: ")
+    raw.push(p.authorize_url)
+    raw.push(", token_url: ")
+    raw.push(p.token_url)
+    raw.push(", device_url: ")
+    raw.push(p.device_url)
+    raw.push(", revoke_url: ")
+    raw.push(p.revoke_url)
+    raw.push(", issuer: ")
+    raw.push(p.issuer)
+    raw.push(", client_id: ")
+    raw.push(p.client_id)
+    raw.push(", client_secret: ")
+    if p.client_secret is .Some(_) { raw.push("Some(<secret>)") } else { raw.push("None") }
+    raw.push(", secret_in: ")
+    raw.push(std.text.show(p.secret_in))
+    raw.push(", scopes: ")
+    push_str_list(mut raw, p.scopes.view_of())
+    raw.push(", redirect: ")
+    raw.push(std.text.show(p.redirect))
+    raw.push(", authorize_params: ")
+    push_pair_list(mut raw, p.authorize_params.view_of())
+    raw.push(", token_params: ")
+    push_pair_list(mut raw, p.token_params.view_of())
+    raw.push(", secret_token_params: ")
+    push_redacted_secret_pair_list(mut raw, p.secret_token_params.view_of())
+    raw.push(", login_needed: ")
+    push_str_list(mut raw, p.login_needed.view_of())
+    raw.push(", require_iss: ")
+    raw.push(if p.require_iss { "true" } else { "false" })
+    raw.push(" }")
+    let secrets = collect_provider_secrets(p, [])
+    defer wipe_str_vec(mut secrets)
+    redact_text(raw, secrets.view_of())
+}
+
+impl std.Show for Provider {
+    fn show(p: Provider, mut s: str) {
+        s.push(show_provider_redacted(p))
+    }
 }
 
 /// OAuth token bundle returned by login and refresh operations.
@@ -115,15 +209,20 @@ priv fn collect_token_secrets(t: Token) -> Vec<str> from {} {
     out
 }
 
-priv fn redact_token_scopes(t: Token) -> Vec<str> {
+priv fn account_info_from_token(name: str, t: Token) -> AccountInfo {
     let secs = collect_token_secrets(t)
     defer wipe_str_vec(mut secs)
-    let out: Vec<str> = []
+    let scopes: Vec<str> = []
     for sc in t.scopes {
         let clean = redact_text(sc, secs.view_of())
-        if !clean.is_empty() { out.push(clean) }
+        if !clean.is_empty() { scopes.push(clean) }
     }
-    out
+    AccountInfo {
+        name: if text_contains_secret(name, secs.view_of()) { redact_text(name, secs.view_of()) } else { name.clone() },
+        expires: t.expires,
+        scopes,
+        has_refresh: t.refresh is .Some(_),
+    }
 }
 
 priv fn format_token_show(t: Token) -> str from {} {

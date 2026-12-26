@@ -1,7 +1,31 @@
 /// Shareable token store service and file-backed implementation.
 namespace login
 
-/// Shareable token store. Programs provide `FileStore(path)`, `MemoryStore()`, or a custom layer wrapped with `CoordinatedStore()`.
+/// Public backend contract for custom token store layers, wrapped by `CoordinatedStore()` to provide `Store`.
+/// Persistent backends shared across processes may also override `check_writable`, `lock_refresh`, and `unlock_refresh`.
+pub shareable service StoreBackend {
+    /// Loads the stored token for `account`, or `.None` if absent.
+    // bandage-ignore-next-line code-duplication -- StoreBackend intentionally mirrors Store's 5 public operations so custom backends must wrap with CoordinatedStore
+    fn load(account: str) -> Option<Token> fails { Error };
+    /// Stores `token` under `account`. `token.id` is never written.
+    fn save(account: str, token: Token) fails { Error };
+    /// Removes `account` from the store, returning `true` if a record existed.
+    fn remove(account: str) -> bool fails { Error };
+    /// Lists all stored accounts without exposing secrets.
+    fn list() -> Vec<AccountInfo> fails { Error };
+    /// Atomically reads the current record for `account`, runs `change`, applies its decision, and returns the record now stored.
+    /// `change` runs under the store lock and must not call `Store` or `StoreBackend` methods; custom backends that retry transactions must run `change` cleanly per attempt.
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error };
+    /// Optional pre-refresh writability check run before spending a refresh token.
+    fn check_writable() fails { Error } { () }
+    /// Optional per-account cross-process refresh lock acquired without holding the store lock. Returns an opaque handle to pass to `unlock_refresh`.
+    fn lock_refresh(_account: str) -> u64 fails { Error } { 0u64 }
+    /// Releases a lock acquired via `lock_refresh`.
+    fn unlock_refresh(_handle: u64) { () }
+}
+
+/// Shareable coordinated token store. Programs provide `FileStore(path)`, `MemoryStore()`, or a custom `StoreBackend` layer wrapped with `CoordinatedStore()`.
+/// Lock-ordering invariant across store implementations: acquire per-account refresh lock (`<target>.refresh-<hash>.lock`) before `<target>.lock` before the `RefreshHub` mutex, and never hold `<target>.lock` during network I/O.
 pub shareable service Store {
     /// Loads the stored token for `account`, or `.None` if absent.
     fn load(account: str) -> Option<Token> fails { Error };
@@ -12,40 +36,31 @@ pub shareable service Store {
     /// Lists all stored accounts without exposing secrets.
     fn list() -> Vec<AccountInfo> fails { Error };
     /// Atomically reads the current record for `account`, runs `change`, applies its decision, and returns the record now stored.
+    /// `change` runs under the store lock and must not call `Store` or `StoreBackend` methods; custom backends that retry transactions must run `change` cleanly per attempt.
     fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error };
     /// Checks that the store can be written before spending a refresh token.
-    priv fn check_writable() fails { Error } { () }
+    priv fn check_writable() fails { Error };
     /// Acquires a per-account refresh lock without holding the store lock. Returns an opaque handle to pass to `unlock_refresh`.
-    priv fn lock_refresh(_account: str) -> u64 fails { Error } { 0u64 }
+    priv fn lock_refresh(account: str) -> u64 fails { Error };
     /// Releases a lock acquired via `lock_refresh`.
-    priv fn unlock_refresh(_handle: u64) { () }
+    priv fn unlock_refresh(handle: u64);
     /// Registers a caller in the in-process single-flight refresh table for `account`.
     /// Returns `> 0` if the caller is the leader, or `0` if queued as a follower on `sink`.
-    priv fn refresh_join(_account: str, move sink: std.sync.Sink<FlightResult>) -> u64 {
-        std.sync.Sink.release(move sink)
-        1u64
-    }
+    priv fn refresh_join(account: str, move sink: std.sync.Sink<FlightResult>) -> u64;
     /// Completes an in-process single-flight refresh and delivers `outcome` to all waiting followers.
-    priv fn refresh_finish(_flight_id: u64, _outcome: FlightResult) { () }
-    /// Returns the original refusal reason if `rt` was previously rejected for `account` with a `login_needed` error.
-    priv fn is_refresh_dead(_account: str, _rt: Secret) -> Option<str> { .None }
-    /// Marks `rt` as rejected for `account` with `reason` so it is never sent again.
-    priv fn mark_refresh_dead(_account: str, _rt: Secret, _reason: str) { () }
+    priv fn refresh_finish(flight_id: u64, outcome: FlightResult);
+    /// Returns the original refusal reason if `(rt, tok_fp)` was previously rejected for `account` with a `login_needed` error.
+    priv fn is_refresh_dead(account: str, rt: Secret, tok_fp: str) -> Option<str>;
+    /// Marks `(rt, tok_fp)` as rejected for `account` with `reason` so it is never sent again while that record remains stored.
+    priv fn mark_refresh_dead(account: str, rt: Secret, tok_fp: str, reason: str);
     /// Atomically checks whether `account` still holds `expected`; if unchanged, marks `rt` dead with `reason` (when non-empty) under the store lock and returns `.Some(expected)`. Otherwise returns the current record (or `.None` if removed) without marking dead.
-    priv fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
-        Store.update(account, { cur =>
-            if cur is .Some(latest) && latest == expected && !reason.is_empty() {
-                Store.mark_refresh_dead(account, rt, reason)
-            }
-            .Keep
-        })?
-    }
-    /// Returns the monotonic cross-process refresh commit generation for `account` (0 when unsupported or no commit recorded yet).
-    priv fn refresh_epoch(_account: str) -> u64 { 0u64 }
+    priv fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error };
+    /// Returns `.Some(gen)` for the monotonic cross-process refresh commit generation of `account`, or `.None` if the state file could not be read.
+    priv fn refresh_epoch(account: str) -> Option<u64>;
     /// Records a committed refresh for `account` while holding its cross-process refresh lock.
-    priv fn record_refresh_commit(_account: str, _replaced_hash: str, _new_hash: str) fails { Error } { () }
+    priv fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) fails { Error };
     /// Reads and validates the latest cross-process committed refresh marker for `account`.
-    priv fn read_refresh_commit(_account: str) -> RefreshCommit fails { Error } { RefreshCommit {} }
+    priv fn read_refresh_commit(account: str) -> RefreshCommit fails { Error };
 }
 
 priv struct RefreshLockTable {
@@ -60,57 +75,6 @@ priv fn close_refresh_locks(move tbl: std.sync.Mutex<RefreshLockTable>) needs { 
         std.sys.Fs.lock(fd, .Unlock) ?? ()
         std.sys.Fs.close_quiet(move fd)
     }
-}
-
-priv fn io_kind_detail(e: std.sys.IoError) -> str {
-    match e.kind {
-        .NotFound => "not found"
-        .Denied => "permission denied"
-        .Exists => "already exists"
-        .NotDir => "not a directory"
-        .IsDir => "is a directory"
-        .Invalid => "invalid argument"
-        .NotEmpty => "directory not empty"
-        .TimedOut => "timed out"
-        .BrokenPipe => "broken pipe"
-        .UnexpectedEof => "unexpected end of file"
-        .WouldBlock => "would block"
-        .Other { code } => "os error $code"
-    }
-}
-
-priv fn account_lock_suffix(account: str) -> str {
-    let digest = std.crypto.sha256(account)
-    let hex = std.enc.hex_str(digest)
-    hex[0u64..16u64].clone()
-}
-
-/// Follows symbolic links up to 40 hops so a symlinked store path stays a symlink and writes update its target.
-priv fn resolve_store_path(path: str) -> str needs { std.sys.Fs } fails { Error } {
-    if path.is_empty() {
-        fail Error.Store { path: "", detail: "store path must not be empty" }
-    }
-    let cur = path.clone()
-    for _ in 0u64..40u64 {
-        match try std.sys.Fs.lstat(cur) {
-            .Ok(st) if st.kind == .Symlink => {
-                let target = match try std.sys.Fs.read_link(cur) {
-                    .Ok(t) => move t
-                    .Err(e) => fail Error.Store { path: path.clone(), detail: "failed to read symbolic link: ${io_kind_detail(e)}" }
-                }
-                if target.starts_with("/") {
-                    cur = target
-                } else {
-                    let parent = (try std.path.parent(cur)).ok() ?? ""
-                    cur = if parent.is_empty() { target } else { std.path.join(parent, target) }
-                }
-            }
-            .Ok(_) => return cur
-            .Err(e) if e.kind is .NotFound => return cur
-            .Err(e) => fail Error.Store { path: path.clone(), detail: "failed to inspect store path: ${io_kind_detail(e)}" }
-        }
-    }
-    fail Error.Store { path: path.clone(), detail: "too many symbolic links" }
 }
 
 /// Creates missing parent directories of `target_path` with mode `0700`.
@@ -150,8 +114,10 @@ priv fn acquire_lock(lock_path: str, display_path: str) -> std.os.Fd needs { std
         .Err(e) => fail Error.Store { path: display_path.clone(), detail: "store is not writable (lock file: ${io_kind_detail(e)})" }
     }
     errdefer std.sys.Fs.close_quiet(move fd)
-    if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) && st.kind != .File {
-        fail Error.Store { path: display_path.clone(), detail: "lock path is not a regular file" }
+    match try std.sys.Fs.stat_fd(fd) {
+        .Ok(st) if st.kind == .File => ()
+        .Ok(_) => fail Error.Store { path: display_path.clone(), detail: "lock path is not a regular file" }
+        .Err(e) => fail Error.Store { path: display_path.clone(), detail: "failed to inspect lock file: ${io_kind_detail(e)}" }
     }
     let delay_ms: i64 = 2i64
     loop {
@@ -189,12 +155,22 @@ priv struct StoreDoc {
     priv accounts: Vec<AccountEntry> = []
 }
 
+priv fn ensure_unique_json_keys(keys: [str], display_path: str, detail: str) fails { Error } {
+    let seen: Set<str> = Set.new()
+    for k in keys {
+        if !seen.insert(k.clone()) {
+            fail Error.Store { path: display_path.clone(), detail: detail.clone() }
+        }
+    }
+}
+
 priv fn decode_account_entry(name: str, val: std.json.Value, display_path: str) -> AccountEntry fails { Error } {
     let .Object { keys, values } = val else {
         fail Error.Store { path: display_path.clone(), detail: "account entry must be a JSON object" }
     }
     let ks = keys.view_of()
     let vs = values.view_of()
+    ensure_unique_json_keys(ks, display_path, "account entry contains duplicate JSON key")?
     let access = match json_obj_str(ks, vs, "access_token") {
         .Some(a) if !a.is_empty() => a
         _ => fail Error.Store { path: display_path.clone(), detail: "account entry missing access_token" }
@@ -250,12 +226,16 @@ priv fn push_json_account(mut out: std.bytes.Bytes, entry: AccountEntry) {
     out.push_str("\"access_token\":")
     let acc = entry.token.access.reveal()
     defer std.text.zeroize(mut acc)
-    out.push_str(std.json.encode<str>(acc))
+    let enc_acc = std.json.encode<str>(acc)
+    defer std.text.zeroize(mut enc_acc)
+    out.push_str(enc_acc)
     if entry.token.refresh is .Some(rt) && !rt.is_empty() {
         out.push_str(",\"refresh_token\":")
         let rts = rt.reveal()
         defer std.text.zeroize(mut rts)
-        out.push_str(std.json.encode<str>(rts))
+        let enc_rts = std.json.encode<str>(rts)
+        defer std.text.zeroize(mut enc_rts)
+        out.push_str(enc_rts)
     }
     out.push_str(",\"token_type\":")
     let kind = if entry.token.kind.is_empty() { "Bearer" } else { entry.token.kind.clone() }
@@ -319,6 +299,7 @@ priv fn read_store_doc(resolved: str, display_path: str) -> StoreDoc needs { std
     }
     let ks = keys.view_of()
     let vs = values.view_of()
+    ensure_unique_json_keys(ks, display_path, "token store root contains duplicate JSON key")?
     match json_obj_get(ks, vs, "login") {
         .Some(.Number { value }) if value.text == "1" => ()
         _ => fail Error.Store { path: display_path.clone(), detail: "token store has missing or unsupported login format version" }
@@ -336,6 +317,7 @@ priv fn read_store_doc(resolved: str, display_path: str) -> StoreDoc needs { std
     let accounts: Vec<AccountEntry> = []
     let aks = akeys.view_of()
     let avs = avals.view_of()
+    ensure_unique_json_keys(aks, display_path, "token store contains duplicate account entry")?
     let an = std.num.min<u64>(aks.len(), avs.len())
     for i in 0u64..an {
         accounts.push(decode_account_entry(aks[i], avs[i], display_path)?)
@@ -344,7 +326,14 @@ priv fn read_store_doc(resolved: str, display_path: str) -> StoreDoc needs { std
 }
 
 priv fn enforce_mode_0600(resolved: str, display_path: str) needs { std.sys.Fs } fails { Error } {
-    if (try std.sys.Fs.lstat(resolved)) is .Ok(st) && st.kind == .File && (st.mode & 0o777u16) != 0o600u16 {
+    let st = match try std.sys.Fs.lstat(resolved) {
+        .Ok(s) => s
+        .Err(e) => fail Error.Store { path: display_path.clone(), detail: "failed to inspect store file mode: ${io_kind_detail(e)}" }
+    }
+    if st.kind != .File {
+        fail Error.Store { path: display_path.clone(), detail: "store path is not a regular file" }
+    }
+    if (st.mode & 0o777u16) != 0o600u16 {
         let fd = match try std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) {
             .Ok(f) => move f
             .Err(e) => fail Error.Store { path: display_path.clone(), detail: "failed to enforce 0600 mode: ${io_kind_detail(e)}" }
@@ -359,7 +348,7 @@ priv fn enforce_mode_0600(resolved: str, display_path: str) needs { std.sys.Fs }
 priv fn write_store_doc_0600(resolved: str, display_path: str, doc: StoreDoc) needs { std.sys.Fs } fails { Error } {
     let bytes = encode_store_doc(doc)
     defer std.crypto.Wipe.wipe_in_place(mut bytes)
-    // `Fs.write` stages at 0600 then copies an existing file's mode; tighten loose group/other bits only after verifying we can write, or tighten post-write so a failed write on a read-only directory never mutates a 0400 file's mode.
+    // `Fs.write` stages at 0600 then copies an existing file's mode; tighten any loose group/other bits (`0o077`) before writing so the staged file never inherits them, and defer owner-only mode normalization (such as `0400 -> 0600`) until after a successful write so a failed write in a read-only directory never mutates a `0400` file's mode.
     if (try std.sys.Fs.lstat(resolved)) is .Ok(st) && st.kind == .File && (st.mode & 0o077u16) != 0u16 {
         enforce_mode_0600(resolved, display_path)?
     }
@@ -380,7 +369,11 @@ priv fn validate_storable_token(token: Token, display_path: str) -> Token fails 
     if !std.text.eq_ignore_ascii_case(token.kind, "bearer") {
         fail Error.Store { path: display_path.clone(), detail: "unsupported token_type for token store" }
     }
-    Token { id: .None, kind: "Bearer", ..token.clone() }
+    let norm_refresh: Option<Secret> = match token.refresh {
+        .Some(rt) if !rt.is_empty() => .Some(rt.clone())
+        _ => .None
+    }
+    Token { id: .None, kind: "Bearer", refresh: norm_refresh, ..token.clone() }
 }
 
 priv fn file_store_update(
@@ -448,7 +441,7 @@ priv fn file_store_check_writable(path: str) needs { std.sys.Fs, std.tasks.Tasks
 }
 
 /// File-backed `Store` storing accounts in one 0600 JSON file at `path`.
-/// Sibling files beside the resolved target are `<path>.lock`, `<path>.refresh-<hash>.lock`, `<path>.refresh-<hash>.state`, `<path>.probe.lock`, and atomic write temp files `.<leaf>.blood-tmp-<pid>-<n>`.
+/// Sibling files beside the resolved target `<target>` (with leaf filename `<leaf>`) are `<target>.lock`, `<target>.refresh-<hash>.lock`, `<target>.refresh-<hash>.state`, `<target>.probe.lock`, and atomic write temp files `.<leaf>*.blood-tmp-*`.
 pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
     let refresh_locks: std.sync.Mutex<RefreshLockTable> = std.sync.Mutex.new(RefreshLockTable {})
     let refresh_hub: std.sync.Mutex<RefreshHub> = std.sync.Mutex.new(RefreshHub {})
@@ -482,12 +475,7 @@ pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
         let doc = read_store_doc(resolved, path)?
         let out: Vec<AccountInfo> = []
         for entry in doc.accounts {
-            out.push(AccountInfo {
-                name: entry.name.clone(),
-                expires: entry.token.expires,
-                scopes: redact_token_scopes(entry.token),
-                has_refresh: entry.token.refresh is .Some(_),
-            })
+            out.push(account_info_from_token(entry.name, entry.token))
         }
         out
     }
@@ -533,11 +521,11 @@ pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
     fn refresh_finish(flight_id: u64, outcome: FlightResult) {
         hub_finish(refresh_hub, flight_id, outcome)
     }
-    fn is_refresh_dead(account: str, rt: Secret) -> Option<str> {
-        hub_dead_reason(refresh_hub, account, rt)
+    fn is_refresh_dead(account: str, rt: Secret, tok_fp: str) -> Option<str> {
+        hub_dead_reason(refresh_hub, account, rt, tok_fp)
     }
-    fn mark_refresh_dead(account: str, rt: Secret, reason: str) {
-        hub_mark_dead(refresh_hub, account, rt, reason)
+    fn mark_refresh_dead(account: str, rt: Secret, tok_fp: str, reason: str) {
+        let _ = hub_mark_dead(refresh_hub, account, rt, tok_fp, reason)
     }
     fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
         let resolved = resolve_store_path(path)?
@@ -550,14 +538,14 @@ pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
             .None => .None
         }
         if cur is .Some(latest) && latest == expected && !reason.is_empty() {
-            hub_mark_dead(refresh_hub, account, rt, reason)
+            let _ = hub_mark_dead(refresh_hub, account, rt, token_commit_fingerprint(expected), reason)
         }
         cur
     }
-    fn refresh_epoch(account: str) -> u64 {
+    fn refresh_epoch(account: str) -> Option<u64> {
         match try read_refresh_commit_file(path, account) {
-            .Ok(c) => c.gen
-            .Err(_) => 0u64
+            .Ok(c) => .Some(c.gen)
+            .Err(_) => .None
         }
     }
     fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) fails { Error } {

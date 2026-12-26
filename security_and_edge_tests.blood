@@ -175,7 +175,7 @@ test "strict parsing rejects wrong-typed refresh_token, conflicting HTTP 200 cod
     assert (try parse_token_response(200u16, "{\"access_token\":\"tok-1\",\"code\":\"invalid_grant\"}", now, [])) is .Err(.OAuth { code: "invalid_grant", .. })
 
     // Malformed RFC 9207 authorization_response_iss_parameter_supported ("true" string instead of bool) fails Error.Protocol.
-    assert (try parse_discovery_doc("https://a.test", "{\"issuer\":\"https://a.test\",\"authorization_endpoint\":\"https://a.test/a\",\"token_endpoint\":\"https://a.test/t\",\"authorization_response_iss_parameter_supported\":\"true\"}")) is .Err(.Protocol { .. })
+    assert (try parse_discovery_doc("https://a.test", "{\"issuer\":\"https://a.test\",\"authorization_endpoint\":\"https://a.test/a\",\"token_endpoint\":\"https://a.test/t\",\"authorization_response_iss_parameter_supported\":\"true\"}", false)) is .Err(.Protocol { .. })
 
     // scope in authorize_params is reserved (must use Provider.scopes).
     let dup_scope_prov = Provider {
@@ -201,8 +201,11 @@ test "strict parsing rejects wrong-typed refresh_token, conflicting HTTP 200 cod
         with_scripted_server([json_reply(200u16, "{}")]) { api_srv =>
             let prov = Provider { token_url: api_srv.url("/token"), client_id: "c1" }
             let orig = Origin.parse(api_srv.url(""))?
+            // MemoryStore rejects non-Bearer on save; a custom StoreBackend returning DPoP is still refused by Authorized.
             provide { MemoryStore() } {
-                Store.save("dpop", Token { access: Secret.new("dpop-tok"), kind: "DPoP" })?
+                assert (try Store.save("dpop", Token { access: Secret.new("dpop-tok"), kind: "DPoP" })) is .Err(.Store { .. })
+            }
+            provide { StaticDpopBackend(), CoordinatedStore() } {
                 provide { Authorized(AuthorizedConfig { provider: prov, account: "dpop", origins: [orig] }) } {
                     assert (try http.Client.get(api_srv.url("/x"))) is .Err(.Request { .. })
                 }
@@ -210,6 +213,16 @@ test "strict parsing rejects wrong-typed refresh_token, conflicting HTTP 200 cod
             assert api_srv.request_count() == 0u64
         }?
     }
+}
+
+priv layer StaticDpopBackend(): StoreBackend {
+    fn load(account: str) -> Option<Token> fails { Error } {
+        if account == "dpop" { .Some(Token { access: Secret.new("dpop-tok"), kind: "DPoP" }) } else { .None }
+    }
+    fn save(_account: str, _token: Token) fails { Error } { () }
+    fn remove(_account: str) -> bool fails { Error } { false }
+    fn list() -> Vec<AccountInfo> fails { Error } { [] }
+    fn update(_account: str, _change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } { .None }
 }
 
 test "cancelled logout still removes the local record unconditionally on both FileStore and MemoryStore" {

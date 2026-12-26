@@ -1,0 +1,102 @@
+/// Regression tests for Opus Round 10 review finding.
+namespace login
+
+test "renew with short-lived tokens refreshes once instead of looping when stored access differs from refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let short_exp = std.time.add(std.sys.Clock.wall(), std.time.seconds(30i64))?
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"A2\",\"refresh_token\":\"rt-3\",\"expires_in\":30}"),
+            json_reply(200u16, "{\"access_token\":\"A3\",\"refresh_token\":\"rt-4\",\"expires_in\":30}"),
+            json_reply(200u16, "{\"access_token\":\"A4\",\"refresh_token\":\"rt-5\",\"expires_in\":30}"),
+            json_reply(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"looped past first refresh\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("A1"), refresh: .Some(Secret.new("rt-2")), expires: .Some(short_exp) })?
+                let tok = renew(prov, "a", Secret.new("A0"))?
+                assert tok.access.reveal() == "A2"
+                assert srv.request_count() == 1u64
+            }
+        }?
+    }
+}
+
+priv layer SignalEpochReadStore(epoch_read: std.sync.Channel<bool>): Store needs { Store } {
+    fn load(account: str) -> Option<Token> fails { Error } { Store.load(account)? }
+    fn save(account: str, token: Token) fails { Error } { Store.save(account, token)? }
+    fn remove(account: str) -> bool fails { Error } { Store.remove(account)? }
+    fn list() -> Vec<AccountInfo> fails { Error } { Store.list()? }
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        Store.update(account, change)?
+    }
+    fn check_writable() fails { Error } { Store.check_writable()? }
+    fn lock_refresh(account: str) -> u64 fails { Error } { Store.lock_refresh(account)? }
+    fn unlock_refresh(handle: u64) { Store.unlock_refresh(handle) }
+    fn refresh_epoch(account: str) -> Option<u64> {
+        let ep = Store.refresh_epoch(account)
+        let _ = epoch_read.try_send(true)
+        ep
+    }
+    fn read_refresh_commit(account: str) -> RefreshCommit fails { Error } { Store.read_refresh_commit(account)? }
+    fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) fails { Error } {
+        Store.record_refresh_commit(account, replaced_hash, new_hash)?
+    }
+    fn refresh_join(account: str, move tx: std.sync.Sink<FlightResult>) -> u64 {
+        Store.refresh_join(account, move tx)
+    }
+    fn refresh_finish(flight_id: u64, res: FlightResult) { Store.refresh_finish(flight_id, res) }
+    fn is_refresh_dead(account: str, rt: Secret, tok_fp: str) -> Option<str> {
+        Store.is_refresh_dead(account, rt, tok_fp)
+    }
+    fn mark_refresh_dead(account: str, rt: Secret, tok_fp: str, reason: str) {
+        Store.mark_refresh_dead(account, rt, tok_fp, reason)
+    }
+    fn mark_dead_if_unchanged(account: str, replaced_tok: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
+        Store.mark_dead_if_unchanged(account, replaced_tok, rt, reason)?
+    }
+}
+
+test "renew across FileStore processes consumes peer fresh short-lived commit when access differs from refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-peerrenew-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+        let short_exp = std.time.add(std.sys.Clock.wall(), std.time.seconds(30i64))?
+
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"A2\",\"refresh_token\":\"rt-3\",\"expires_in\":30}" },
+            json_reply(200u16, "{\"access_token\":\"A3-redundant\",\"refresh_token\":\"rt-4\",\"expires_in\":30}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(sp) } {
+                Store.save("a", Token { access: Secret.new("A1"), refresh: .Some(Secret.new("rt-2")), expires: .Some(short_exp) })?
+            }
+            let epoch_read = std.sync.Channel.new<bool>(1u64)
+            defer std.sync.Channel.release(move epoch_read)
+            scope {
+                // Process B starts refreshing A1 -> A2 (30s) and holds the per-account refresh lock.
+                let proc_b = fork {
+                    provide { FileStore(sp) } {
+                        try token(prov, "a")
+                    }
+                }
+                assert srv.wait_requests(1u64)
+
+                // Process A calls renew(refused: A0) in a separate FileStore instance while Process B holds the lock.
+                let proc_a = fork {
+                    provide { FileStore(sp), SignalEpochReadStore(epoch_read) } {
+                        try renew(prov, "a", Secret.new("A0"))
+                    }
+                }
+                assert (try epoch_read.recv()) is .Ok(true)
+                // Release Process B's refresh; Process A should consume A2 from .state without making a second request.
+                srv.release()
+                let res_b = std.tasks.Task.join_ok(move proc_b)
+                let res_a = std.tasks.Task.join_ok(move proc_a)
+                assert res_b is .Ok(tb) && tb.access.reveal() == "A2"
+                assert res_a is .Ok(ta) && ta.access.reveal() == "A2"
+            }
+            assert srv.request_count() == 1u64
+        }?
+    }
+}

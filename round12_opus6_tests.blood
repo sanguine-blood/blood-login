@@ -1,0 +1,205 @@
+/// Regression tests for Opus Round 6 review findings.
+namespace login
+
+test "non-rotating refresh losing CAS to concurrent sign-in does not revoke old refresh token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+
+        // 1. Server omits refresh_token; concurrent sign-in saves access-only token (e.g. Google re-consent).
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"acc-refreshed\",\"expires_in\":3600}" },
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("acc-1"), refresh: .Some(Secret.new("rt-old")), expires: .Some(expired) })?
+                scope {
+                    let ref_task = fork { try token(prov, "a") }
+                    assert srv.wait_requests(1u64)
+                    let saved_ok = (try Store.save("a", Token { access: Secret.new("acc-google-reconsent"), refresh: .None, expires: .Some(future) })) is .Ok(_)
+                    srv.release()
+                    let res = std.tasks.Task.join_ok(move ref_task)
+                    assert saved_ok
+                    assert res is .Ok(tok) && tok.access.reveal() == "acc-google-reconsent"
+                }
+                assert srv.request_count() == 1u64
+            }
+        }?
+
+        // 2. Server omits refresh_token; concurrent sign-in saves a different refresh token.
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"acc-refreshed\",\"expires_in\":3600}" },
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("acc-1"), refresh: .Some(Secret.new("rt-old")), expires: .Some(expired) })?
+                scope {
+                    let ref_task = fork { try token(prov, "a") }
+                    assert srv.wait_requests(1u64)
+                    let saved_ok = (try Store.save("a", Token { access: Secret.new("acc-signin-2"), refresh: .Some(Secret.new("rt-signin-2")), expires: .Some(future) })) is .Ok(_)
+                    srv.release()
+                    let res = std.tasks.Task.join_ok(move ref_task)
+                    assert saved_ok
+                    assert res is .Ok(tok) && tok.access.reveal() == "acc-signin-2"
+                }
+                assert srv.request_count() == 1u64
+            }
+        }?
+
+        // 3. Server echoes the same refresh_token (still non-rotating); concurrent sign-in saves access-only token.
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"acc-refreshed\",\"refresh_token\":\"rt-old\",\"expires_in\":3600}" },
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("acc-1"), refresh: .Some(Secret.new("rt-old")), expires: .Some(expired) })?
+                scope {
+                    let ref_task = fork { try token(prov, "a") }
+                    assert srv.wait_requests(1u64)
+                    let saved_ok = (try Store.save("a", Token { access: Secret.new("acc-google-echo"), refresh: .None, expires: .Some(future) })) is .Ok(_)
+                    srv.release()
+                    let res = std.tasks.Task.join_ok(move ref_task)
+                    assert saved_ok
+                    assert res is .Ok(tok) && tok.access.reveal() == "acc-google-echo"
+                }
+                assert srv.request_count() == 1u64
+            }
+        }?
+    }
+}
+
+priv layer SignalFollowerJoinStore(joined: std.sync.Channel<bool>): Store needs { Store } {
+    fn load(account: str) -> Option<Token> fails { Error } { Store.load(account)? }
+    fn save(account: str, token: Token) fails { Error } { Store.save(account, token)? }
+    fn remove(account: str) -> bool fails { Error } { Store.remove(account)? }
+    fn list() -> Vec<AccountInfo> fails { Error } { Store.list()? }
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        Store.update(account, change)?
+    }
+    fn check_writable() fails { Error } { Store.check_writable()? }
+    fn lock_refresh(account: str) -> u64 fails { Error } { Store.lock_refresh(account)? }
+    fn unlock_refresh(handle: u64) { Store.unlock_refresh(handle) }
+    fn refresh_epoch(account: str) -> Option<u64> { Store.refresh_epoch(account) }
+    fn read_refresh_commit(account: str) -> RefreshCommit fails { Error } { Store.read_refresh_commit(account)? }
+    fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) fails { Error } {
+        Store.record_refresh_commit(account, replaced_hash, new_hash)?
+    }
+    fn refresh_join(account: str, move tx: std.sync.Sink<FlightResult>) -> u64 {
+        let id = Store.refresh_join(account, move tx)
+        if id == 0u64 {
+            let _ = joined.try_send(true)
+        }
+        id
+    }
+    fn refresh_finish(flight_id: u64, res: FlightResult) { Store.refresh_finish(flight_id, res) }
+    fn is_refresh_dead(account: str, rt: Secret, tok_fp: str) -> Option<str> {
+        Store.is_refresh_dead(account, rt, tok_fp)
+    }
+    fn mark_refresh_dead(account: str, rt: Secret, tok_fp: str, reason: str) {
+        Store.mark_refresh_dead(account, rt, tok_fp, reason)
+    }
+    fn mark_dead_if_unchanged(account: str, replaced_tok: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
+        Store.mark_dead_if_unchanged(account, replaced_tok, rt, reason)?
+    }
+}
+
+test "CAS-loss revocation releases refresh lock, wakes followers immediately, and caps leader wait at 500ms" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-casrev-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+
+        with_scripted_server([
+            // 1. Refresh returns rotated RT2.
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"acc-lost\",\"refresh_token\":\"rt-orphaned-2\",\"expires_in\":3600}" },
+            // 2. Revocation endpoint hangs indefinitely.
+            .Hang,
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            let joined = std.sync.Channel.new<bool>(1u64)
+            defer std.sync.Channel.release(move joined)
+            let fol_done = std.sync.Channel.new<Result<Token, Error>>(1u64)
+            defer std.sync.Channel.release(move fol_done)
+            let lead_done = std.sync.Channel.new<Result<Token, Error>>(1u64)
+            defer std.sync.Channel.release(move lead_done)
+            provide { FileStore(sp), SignalFollowerJoinStore(joined) } {
+                Store.save("a", Token { access: Secret.new("acc-1"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                let peer_lock_ok = false
+                let follower_fast = false
+                let leader_fast = false
+                scope {
+                    let leader = fork {
+                        let r = try token_with(prov, "a", 20_000u64)
+                        let _ = lead_done.try_send(move r)
+                    }
+                    assert srv.wait_requests(1u64)
+
+                    // Start a follower that joins the in-flight refresh before concurrent sign-in overwrites the store.
+                    let follower = fork {
+                        let r = try token_with(prov, "a", 20_000u64)
+                        let _ = fol_done.try_send(move r)
+                    }
+                    assert (try joined.recv()) is .Ok(true)
+
+                    // Concurrent sign-in wins the CAS.
+                    let saved_ok = (try Store.save("a", Token { access: Secret.new("acc-winner"), refresh: .Some(Secret.new("rt-winner")), expires: .Some(future) })) is .Ok(_)
+                    assert saved_ok
+                    srv.release()
+
+                    // Wait until the leader is actively stuck inside the hanging /revoke request.
+                    assert srv.wait_requests(2u64)
+
+                    // 1. Cross-process refresh lock must ALREADY be released while /revoke is hanging.
+                    let lock_res: Result<bool, Error> = try {
+                        with_timeout(std.time.millis(200)) {
+                            try {
+                                provide { FileStore(sp) } {
+                                    let h = Store.lock_refresh("a")?
+                                    Store.unlock_refresh(h)
+                                    true
+                                }
+                            }
+                        }
+                    } catch {
+                        std.tasks.Timeout {} => .Ok(false)
+                    }
+                    peer_lock_ok = lock_res is .Ok(true)
+
+                    // 2. In-process follower must ALREADY receive the winning token without waiting on /revoke.
+                    let fol_res = try {
+                        with_timeout(std.time.millis(200)) {
+                            match try fol_done.recv() {
+                                .Ok(r) => move r
+                                .Err(_) => Result<Token, Error>.Err(Error.Cancelled)
+                            }
+                        }
+                    } catch {
+                        std.tasks.Timeout {} => Result<Token, Error>.Err(Error.TimedOut { detail: "follower blocked on revoke" })
+                    }
+                    follower_fast = fol_res is .Ok(t) && t.access.reveal() == "acc-winner"
+
+                    // 3. Leader itself must finish within the 500ms shielded cap (well under 20_000ms).
+                    let lead_res = try {
+                        with_timeout(std.time.millis(2_500)) {
+                            match try lead_done.recv() {
+                                .Ok(r) => move r
+                                .Err(_) => Result<Token, Error>.Err(Error.Cancelled)
+                            }
+                        }
+                    } catch {
+                        std.tasks.Timeout {} => Result<Token, Error>.Err(Error.TimedOut { detail: "leader blocked for full timeout" })
+                    }
+                    leader_fast = lead_res is .Ok(t) && t.access.reveal() == "acc-winner"
+                    srv.release()
+                    let _ = std.tasks.Task.join_ok(move follower)
+                    let _ = std.tasks.Task.join_ok(move leader)
+                }
+                assert peer_lock_ok
+                assert follower_fast
+                assert leader_fast
+            }
+        }?
+    }
+}

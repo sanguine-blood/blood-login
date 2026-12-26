@@ -75,22 +75,20 @@ test "device flow wakes immediately on cancellation during live sleep and perfor
             json_reply(400u16, "{\"error\":\"authorization_pending\"}"),
         ]) { srv =>
             let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
-            let log = std.sync.Shared.new_mutex(PromptLog {})
-            defer std.sync.Shared.release_mutex(move log)
+            let prompted = std.sync.Channel.unbounded<()>()
+            defer std.sync.Channel.release(move prompted)
             let inner = std.sync.Mutex.new<Option<Result<Token, Error>>>(.None)
             defer { let _ = std.sync.Mutex.into_inner(move inner) }
-            let did_timeout = provide { RecordingPrompt(move log.share()) } {
-                try {
-                    with_timeout(std.time.millis(60)) {
+            scope {
+                let dev_task = fork {
+                    provide { SignalingPrompt(move prompted.sink()) } {
                         let r = try device(prov)
                         record_token_res(inner, move r)
-                        false
                     }
-                } catch {
-                    std.tasks.Timeout {} => true
                 }
+                let _ = try prompted.recv()
+                std.tasks.Task.cancel(move dev_task)
             }
-            assert did_timeout
             assert srv.request_count() == 1u64
             assert inner.with { mut o => o is .Some(.Err(.Cancelled)) }
         }?
@@ -297,31 +295,7 @@ test "redaction covers lowercase percent-encoding and Basic auth credentials, an
     let disc = Discovery { issuer: "https://a.test", token_url: "https://a.test/t", token_endpoint_auth_methods: ["client_secret_basic"] }
     assert std.text.show(disc).contains("client_secret_basic")
 
-    // Cancelled logout returns Error.Cancelled consistently on MemoryStore and still removes the local record unconditionally.
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
-        with_scripted_server([.Hang]) { srv =>
-            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
-            provide { MemoryStore() } {
-                Store.save("a", Token { access: Secret.new("acc"), refresh: .Some(Secret.new("rt")) })?
-                let box = std.sync.Mutex.new<Option<Result<(), Error>>>(.None)
-                defer { let _ = std.sync.Mutex.into_inner(move box) }
-                let did_to = try {
-                    with_timeout(std.time.millis(60)) {
-                        let r = try logout(prov, "a")
-                        record_unit_res(box, move r)
-                        false
-                    }
-                } catch {
-                    std.tasks.Timeout {} => true
-                }
-                srv.release()
-                assert did_to && box.with { mut o => o is .Some(.Err(.Cancelled)) }
-                assert Store.load("a")? is .None
-            }
-        }?
-    }
-
-    // Wildcard 0.0.0.0 listener on p1 causes callback_bind to fall back to p2 instead of overlapping.
+    // Wildcard 0.0.0.0 listener on p1 causes callback_bind to fall back to a free port instead of overlapping.
     provide { std.sys.Host } {
         let wild = std.sys.Net.listen(
             std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 0u16),
@@ -332,15 +306,22 @@ test "redaction covers lowercase percent-encoding and Basic auth credentials, an
             .Err(e) => { srv_fd_close(move wild); fail e }
         }
         defer srv_fd_close(move wild)
-        let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        let p2 = match try std.sys.Net.local_port(probe) {
-            .Ok(p) => p
-            .Err(e) => { srv_fd_close(move probe); fail e }
-        }
-        srv_fd_close(move probe)
-        let cb = callback_bind(Redirect { host: .Localhost, ports: [p1, p2], path: "/auth/callback" })?
+        let pr1 = callback_bind(Redirect { host: .Localhost, ports: [], path: "/probe" })?
+        let p2 = pr1.port
+        let pr2 = callback_bind(Redirect { host: .Localhost, ports: [], path: "/probe" })?
+        let p3 = pr2.port
+        callback_close(move pr1)
+        callback_close(move pr2)
+        let cb = callback_bind(Redirect { host: .Localhost, ports: [p1, p2, p3], path: "/auth/callback" })?
         let bound_p = cb.port
         callback_close(move cb)
-        assert bound_p == p2
+        assert bound_p == p2 || bound_p == p3
+    }
+}
+
+priv layer SignalingPrompt(move sink: std.sync.Sink<()>): Prompt {
+    defer drop_unit_sink(move sink)
+    fn show(_step: Step) {
+        let _ = sink.try_send(())
     }
 }

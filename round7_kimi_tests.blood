@@ -1,0 +1,182 @@
+/// Regression tests for Kimi 3.1-Pro Round 1 review findings.
+namespace login
+
+test "renew leader retries instead of returning refused token after CAS loss to same-access save" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+        with_scripted_server([
+            // First refresh (leader loses CAS to a concurrent save keeping the SAME refused access token "refused-A").
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"lost-cas-tok\",\"refresh_token\":\"rt-lost\",\"expires_in\":3600}" },
+            // Second refresh MUST run because the leader must not return the refused access token "refused-A".
+            json_reply(200u16, "{\"access_token\":\"fresh-B\",\"refresh_token\":\"rt-3\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("refused-A"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                scope {
+                    let leader = fork { try renew(prov, "a", Secret.new("refused-A")) }
+                    assert srv.wait_requests(1u64)
+                    // Concurrent save changes refresh_token/expires (so full-Token CAS fails) but keeps the SAME refused access token!
+                    let save_ok = (try Store.save("a", Token { access: Secret.new("refused-A"), refresh: .Some(Secret.new("rt-2")), expires: .Some(future) })) is .Ok(_)
+                    srv.release()
+                    let res = std.tasks.Task.join_ok(move leader)
+                    assert save_ok
+                    assert res is .Ok(tok) && tok.access.reveal() == "fresh-B"
+                }
+                assert srv.request_count() == 2u64
+            }
+        }?
+    }
+}
+
+priv layer CancelOnFirstRemoveStore(
+    move first_remove_entered: std.sync.Sink<()>,
+    move first_remove_cancelled: std.sync.Sink<()>,
+): Store needs { Store } {
+    defer drop_unit_sink(move first_remove_entered)
+    defer drop_unit_sink(move first_remove_cancelled)
+
+    fn load(account: str) -> Option<Token> fails { Error } { Store.load(account)? }
+    fn save(account: str, token: Token) fails { Error } { Store.save(account, token)? }
+    fn remove(account: str) -> bool fails { Error } { Store.remove(account)? }
+    fn list() -> Vec<AccountInfo> fails { Error } { Store.list()? }
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        let _ = first_remove_entered.try_send(())
+        match try Store.update(account, change) {
+            .Ok(res) => res
+            .Err(e) => {
+                if e is .Cancelled {
+                    let _ = first_remove_cancelled.try_send(())
+                }
+                fail e
+            }
+        }
+    }
+    fn check_writable() fails { Error } { Store.check_writable()? }
+    fn lock_refresh(account: str) -> u64 fails { Error } { Store.lock_refresh(account)? }
+    fn unlock_refresh(handle: u64) { Store.unlock_refresh(handle) }
+    fn refresh_join(account: str, move sink: std.sync.Sink<FlightResult>) -> u64 { Store.refresh_join(account, move sink) }
+    fn refresh_finish(flight_id: u64, outcome: FlightResult) { Store.refresh_finish(flight_id, outcome) }
+    fn is_refresh_dead(account: str, rt: Secret, tok_fp: str) -> Option<str> { Store.is_refresh_dead(account, rt, tok_fp) }
+    fn mark_refresh_dead(account: str, rt: Secret, tok_fp: str, reason: str) { Store.mark_refresh_dead(account, rt, tok_fp, reason) }
+    fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
+        Store.mark_dead_if_unchanged(account, expected, rt, reason)?
+    }
+    fn refresh_epoch(account: str) -> Option<u64> { Store.refresh_epoch(account) }
+    fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) fails { Error } {
+        Store.record_refresh_commit(account, replaced_hash, new_hash)?
+    }
+    fn read_refresh_commit(account: str) -> RefreshCommit fails { Error } { Store.read_refresh_commit(account)? }
+}
+
+priv fn drive_cancelled_logout(
+    prov: Provider,
+    entered_ch: std.sync.Channel<()>,
+    inner: std.sync.Mutex<Option<Result<(), Error>>>,
+) needs { Store, http.Client, std.tasks.Tasks } {
+    scope {
+        let lo_task = fork {
+            let r = try logout(prov, "a")
+            record_unit_res(inner, move r)
+        }
+        let _ = try entered_ch.recv()
+        std.tasks.Task.cancel(move lo_task)
+    }
+}
+
+test "logout still removes local record when cancellation arrives while waiting on store lock after revocation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-canc-rm-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+
+        with_scripted_server([
+            .Response { status: 200u16, headers: [], body: "" },
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            provide { FileStore(sp) } {
+                Store.save("a", Token { access: Secret.new("acc"), refresh: .Some(Secret.new("rt")) })?
+                let hold_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${sp}.lock"), .ReadWriteCreateNoFollow, 0o600u32)?
+                defer unlock_and_close(move hold_fd)
+                std.sys.Fs.lock(hold_fd, .Exclusive)?
+                let inner = std.sync.Mutex.new<Option<Result<(), Error>>>(.None)
+                defer { let _ = std.sync.Mutex.into_inner(move inner) }
+                let entered_ch = std.sync.Channel.unbounded<()>()
+                defer std.sync.Channel.release(move entered_ch)
+                let cancelled_ch = std.sync.Channel.unbounded<()>()
+                defer std.sync.Channel.release(move cancelled_ch)
+                provide { CancelOnFirstRemoveStore(move entered_ch.sink(), move cancelled_ch.sink()) } {
+                    scope {
+                        let driver = fork { drive_cancelled_logout(prov, entered_ch, inner) }
+                        let _ = try cancelled_ch.recv()
+                        std.sys.Fs.lock(hold_fd, .Unlock) ?? ()
+                        std.tasks.Task.join_ok(move driver)
+                    }
+                }
+                assert inner.with { mut o => o is .Some(.Err(.Cancelled)) }
+                assert Store.load("a")? is .None
+            }
+        }?
+    }
+}
+
+test "Origin.parse rejects non-loopback cleartext http origins" {
+    assert (try Origin.parse("http://api.example.test/v1")) is .Err(.InvalidConfig { .. })
+    assert (try Origin.parse("http://192.168.1.10:8080/api")) is .Err(.InvalidConfig { .. })
+    assert (try Origin.parse("http://127.0.0.1:8080/api")) is .Ok(_)
+    assert (try Origin.parse("http://localhost:8080/api")) is .Ok(_)
+    assert (try Origin.parse("http://[::1]:8080/api")) is .Ok(_)
+}
+
+priv fn mk_tls_err(kind: http.TlsErrorKind) -> http.ClientError {
+    http.ClientError.Request { method: .Post, url: "https://idp.example.test/token", kind: .Tls { kind, detail: "tls fail" } }
+}
+
+test "permanent TLS errors are not classified as transient and fail device polling immediately" {
+    assert !is_transient_client_error(mk_tls_err(.BadCert))
+    assert !is_transient_client_error(mk_tls_err(.UnknownCa))
+    assert !is_transient_client_error(mk_tls_err(.HostnameMismatch))
+    assert !is_transient_client_error(mk_tls_err(.Expired))
+    assert !is_transient_client_error(mk_tls_err(.Disabled))
+    assert !is_transient_client_error(mk_tls_err(.Protocol))
+    assert is_transient_client_error(mk_tls_err(.Closed))
+}
+
+priv layer SlowTestClockPrompt(advance_secs: i64): Prompt needs { std.sys.Clock.TestControl } {
+    fn show(_step: Step) {
+        std.sys.Clock.TestControl.advance(std.time.seconds(advance_secs))
+    }
+}
+
+test "device code expiry counts time spent in Prompt.show" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"dc-slow\",\"user_code\":\"SLOW-1\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":10,\"interval\":5}"),
+            json_reply(200u16, "{\"access_token\":\"must-not-poll\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
+            let res = provide { std.sys.Clock.Test, SlowTestClockPrompt(15i64) } {
+                std.sys.Clock.Test.reset()
+                try device(prov)
+            }
+            assert res == .Err(.Expired)
+            assert srv.request_count() == 1u64
+        }?
+    }
+}
+
+test "callback listener rejects duplicate Content-Length headers" {
+    let expect = CallbackExpect {
+        host: .Ip,
+        port: 9999u16,
+        path: "/cb",
+        state: "GOODSTATE",
+        issuer: "",
+        app_name: "Demo",
+    }
+    let conflicting = "GET /cb?state=GOODSTATE&code=c1 HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n"
+    let dec = evaluate_callback_request(conflicting, false, expect)
+    assert dec.outcome is .None
+    assert dec.response.starts_with("HTTP/1.1 400")
+}

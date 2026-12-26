@@ -81,12 +81,12 @@ priv fn discovery_origin_and_path(u: http.Url) -> (str, str) {
     (origin, path)
 }
 
-priv fn fetch_discovery_doc(url: str) -> (u16, str) needs { http.Client } fails { Error } {
+priv fn fetch_discovery_doc(url: str, timeout_ms: u64) -> (u16, str) needs { http.Client } fails { Error } {
     let req = match try {
         http.ClientRequest.get(url)
             .with_header("Accept", "application/json")?
             .with_header("Connection", "close")?
-            .with_timeout(endpoint_timeout(DEFAULT_TOKEN_TIMEOUT_MS))
+            .with_timeout(endpoint_timeout(timeout_ms))
             .with_max_response_bytes(MAX_ENDPOINT_RESPONSE_BYTES)
     } {
         .Ok(r) => move r
@@ -117,7 +117,25 @@ priv fn json_str_list(keys: [str], values: [std.json.Value], wanted: str) -> Vec
     out
 }
 
-priv fn parse_discovery_doc(expected_issuer: str, body: str) -> Discovery fails { Error } {
+priv fn optional_discovery_url(
+    ks: [str],
+    vs: [std.json.Value],
+    field: str,
+    allow_loopback_http: bool,
+) -> str fails { Error } {
+    match json_obj_get(ks, vs, field) {
+        .None => ""
+        .Some(.Str { value }) => {
+            if !value.is_empty() {
+                let _ = validate_server_url(value, field, false, allow_loopback_http)?
+            }
+            value
+        }
+        _ => fail Error.Protocol { detail: "discovery $field must be a string" }
+    }
+}
+
+priv fn parse_discovery_doc(expected_issuer: str, body: str, allow_loopback_http: bool) -> Discovery fails { Error } {
     let root = match try std.json.decode<std.json.Value>(body) {
         .Ok(v) => move v
         .Err(_) => fail Error.Protocol { detail: "discovery document is not valid JSON" }
@@ -138,20 +156,11 @@ priv fn parse_discovery_doc(expected_issuer: str, body: str) -> Discovery fails 
         .Some(v) if !v.is_empty() => v
         _ => fail Error.Protocol { detail: "discovery document missing token_endpoint" }
     }
-    let _ = validate_server_url(token_url, "token_endpoint", false)?
+    let _ = validate_server_url(token_url, "token_endpoint", false, allow_loopback_http)?
 
-    let authorize_url = json_obj_str(ks, vs, "authorization_endpoint") ?? ""
-    if !authorize_url.is_empty() {
-        let _ = validate_server_url(authorize_url, "authorization_endpoint", false)?
-    }
-    let device_url = json_obj_str(ks, vs, "device_authorization_endpoint") ?? ""
-    if !device_url.is_empty() {
-        let _ = validate_server_url(device_url, "device_authorization_endpoint", false)?
-    }
-    let revoke_url = json_obj_str(ks, vs, "revocation_endpoint") ?? ""
-    if !revoke_url.is_empty() {
-        let _ = validate_server_url(revoke_url, "revocation_endpoint", false)?
-    }
+    let authorize_url = optional_discovery_url(ks, vs, "authorization_endpoint", allow_loopback_http)?
+    let device_url = optional_discovery_url(ks, vs, "device_authorization_endpoint", allow_loopback_http)?
+    let revoke_url = optional_discovery_url(ks, vs, "revocation_endpoint", allow_loopback_http)?
     if authorize_url.is_empty() && device_url.is_empty() {
         fail Error.Protocol { detail: "discovery document missing authorization_endpoint" }
     }
@@ -173,25 +182,26 @@ priv fn parse_discovery_doc(expected_issuer: str, body: str) -> Discovery fails 
 }
 
 /// Discovers authorization server metadata from `issuer`, trying RFC 8414 first and falling back to OpenID Connect Discovery.
-pub fn discover(issuer: str) -> Discovery needs { http.Client } fails { Error } {
+pub fn discover(issuer: str, timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS) -> Discovery needs { http.Client } fails { Error } {
     if issuer.contains("?") || issuer.contains("#") {
         fail Error.InvalidConfig { detail: "issuer URL must not contain a query or fragment" }
     }
     let parsed = validate_url(issuer, "issuer")?
+    let allow_loopback_http = parsed.scheme is .Http
     let (origin, path) = discovery_origin_and_path(parsed)
     let rfc8414_url = "${origin}/.well-known/oauth-authorization-server${path}"
     let oidc_url = "${origin}${path}/.well-known/openid-configuration"
 
-    let (status1, body1) = fetch_discovery_doc(rfc8414_url)?
+    let (status1, body1) = fetch_discovery_doc(rfc8414_url, timeout_ms)?
     if status1 == 200u16 {
-        return parse_discovery_doc(issuer, body1)?
+        return parse_discovery_doc(issuer, body1, allow_loopback_http)?
     }
     if status1 != 404u16 && status1 != 405u16 {
         fail Error.Http { detail: "discovery endpoint returned HTTP $status1" }
     }
-    let (status2, body2) = fetch_discovery_doc(oidc_url)?
+    let (status2, body2) = fetch_discovery_doc(oidc_url, timeout_ms)?
     if status2 != 200u16 {
         fail Error.Http { detail: "discovery endpoint returned HTTP $status2" }
     }
-    parse_discovery_doc(issuer, body2)?
+    parse_discovery_doc(issuer, body2, allow_loopback_http)?
 }

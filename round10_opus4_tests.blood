@@ -1,0 +1,42 @@
+/// Regression tests for Opus Round 4 review findings.
+namespace login
+
+test "logout revokes rotated refresh token committed while initial revocation was in flight" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        with_scripted_server([
+            // 1. Initial logout revocation of old RT1 is held in flight.
+            .Held { status: 200u16, headers: [], body: "" },
+            // 2. Concurrent refresh succeeds and commits rotated RT2 while logout's /revoke is held.
+            json_reply(200u16, "{\"access_token\":\"acc-v2\",\"refresh_token\":\"rt-rotated-v2\",\"expires_in\":3600}"),
+            // 3. Logout's atomic removal sees RT2 != RT1 and revokes RT2 as well!
+            .Response { status: 200u16, headers: [], body: "" },
+        ]) { srv =>
+            let prov = Provider {
+                token_url: srv.url("/token"),
+                revoke_url: srv.url("/revoke"),
+                client_id: "c1",
+            }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("acc-v1"), refresh: .Some(Secret.new("rt-old-v1")), expires: .Some(expired) })?
+                scope {
+                    let lo_task = fork { try logout(prov, "a") }
+                    assert srv.wait_requests(1u64)
+                    // Refresh runs to completion and commits T1 (rt-rotated-v2) while logout's /revoke is still held.
+                    let refreshed = try token(prov, "a")
+                    assert refreshed is .Ok(t) && t.access.reveal() == "acc-v2"
+                    srv.release()
+                    let lo_res = std.tasks.Task.join_ok(move lo_task)
+                    assert lo_res is .Ok(_)
+                }
+                assert Store.load("a")? is .None
+                let reqs = srv.requests()
+                assert reqs.len() == 3u64
+                assert reqs[0].target == "/revoke" && reqs[0].form_param("token") == .Some("rt-old-v1")
+                assert reqs[1].target == "/token"
+                assert reqs[2].target == "/revoke" && reqs[2].form_param("token") == .Some("rt-rotated-v2")
+                assert reqs[2].form_param("token_type_hint") == .Some("refresh_token")
+            }
+        }?
+    }
+}

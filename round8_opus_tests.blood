@@ -1,0 +1,177 @@
+/// Regression tests for Opus Round 2 review findings.
+namespace login
+
+test "second Attempt.wait joins active exchange immediately instead of hanging until timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"shared-exch-tok\",\"token_type\":\"Bearer\"}" },
+        ]) { srv =>
+            let prov = Provider {
+                authorize_url: srv.url("/auth"),
+                token_url: srv.url("/token"),
+                client_id: "c1",
+                redirect: Redirect { host: .Ip, ports: [], path: "/cb" },
+            }
+            let a = Attempt.start(prov, BrowserOptions { timeout_ms: 60_000u64 })?
+            defer Attempt.close(move a)
+            let st = parse_query_val(a.url(), "state") ?? ""
+            let cb_url = "${a.redirect_uri()}?state=${st}&code=c1"
+            let res2: Result<Token, Error> = scope {
+                // Start redeem first so it claims `exchanging = true` and blocks on srv.
+                let red = fork { try a.redeem(cb_url) }
+                assert srv.wait_requests(1u64)
+                // First wait consumes the single wake message then cancels immediately via with_timeout.
+                let _ = try {
+                    with_timeout(std.time.millis(20)) {
+                        let _ = try a.wait()
+                        false
+                    }
+                } catch {
+                    std.tasks.Timeout {} => true
+                }
+                // Second wait starts while `exchanging == true` and `wake` is already drained: must NOT block for 60s!
+                let w2 = fork {
+                    try {
+                        with_timeout(std.time.millis(2_000)) {
+                            try a.wait()
+                        }
+                    } catch {
+                        std.tasks.Timeout {} => Result<Token, Error>.Err(Error.TimedOut { detail: "second wait hung" })
+                    }
+                }
+                srv.release()
+                let r_red = std.tasks.Task.join_ok(move red)
+                let r_w2 = std.tasks.Task.join_ok(move w2)
+                assert r_red is .Ok(t1) && t1.access.reveal() == "shared-exch-tok"
+                r_w2
+            }
+            assert res2 is .Ok(t2) && t2.access.reveal() == "shared-exch-tok"
+        }?
+    }
+}
+
+test "refresh that loses CAS to concurrent logout best-effort revokes rotated refresh token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        with_scripted_server([
+            // 1. Refresh returns rotated RT2.
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"new-acc-2\",\"refresh_token\":\"rt-rotated-2\",\"expires_in\":3600}" },
+            // 2. Concurrent logout revokes old RT1.
+            .Response { status: 200u16, headers: [], body: "" },
+            // 3. After CAS sees .None (logged out), refresh best-effort revokes RT2!
+            .Response { status: 200u16, headers: [], body: "" },
+        ]) { srv =>
+            let prov = Provider {
+                token_url: srv.url("/token"),
+                revoke_url: srv.url("/revoke"),
+                client_id: "c1",
+            }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("old-acc-1"), refresh: .Some(Secret.new("rt-old-1")), expires: .Some(expired) })?
+                scope {
+                    let ref_task = fork { try token(prov, "a") }
+                    assert srv.wait_requests(1u64)
+                    let lo_ok = (try logout(prov, "a")) is .Ok(_)
+                    srv.release()
+                    let ref_res = std.tasks.Task.join_ok(move ref_task)
+                    assert lo_ok
+                    assert ref_res is .Err(.LoginNeeded { account: "a", .. })
+                }
+                assert Store.load("a")? is .None
+                let reqs = srv.requests()
+                assert reqs.len() == 3u64
+                assert reqs[2].target == "/revoke"
+                assert reqs[2].form_param("token") == .Some("rt-rotated-2")
+                assert reqs[2].form_param("token_type_hint") == .Some("refresh_token")
+            }
+        }?
+    }
+}
+
+test "renew refreshes instead of returning an already-expired different stored token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"fresh-after-expired-B\",\"refresh_token\":\"rt-3\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("expired-B"), refresh: .Some(Secret.new("rt-2")), expires: .Some(expired) })?
+                let tok = renew(prov, "a", Secret.new("refused-A"))?
+                assert tok.access.reveal() == "fresh-after-expired-B"
+                assert srv.request_count() == 1u64
+            }
+        }?
+    }
+}
+
+test "device flow backs off on transient 5xx responses and succeeds on subsequent poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"dc-5xx\",\"user_code\":\"U5XX\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":120,\"interval\":5}"),
+            .Response { status: 502u16, headers: [], body: "Bad Gateway" },
+            .Response { status: 503u16, headers: [], body: "Service Unavailable" },
+            json_reply(200u16, "{\"access_token\":\"ok-after-5xx\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let tok = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                device(prov)?
+            }
+            assert tok.access.reveal() == "ok-after-5xx"
+            assert srv.request_count() == 4u64
+        }?
+    }
+}
+
+priv layer RetryingUpdateBackend(newer: Token): StoreBackend needs { StoreBackend } {
+    fn load(account: str) -> Option<Token> fails { Error } { StoreBackend.load(account)? }
+    fn save(account: str, token: Token) fails { Error } { StoreBackend.save(account, token)? }
+    fn remove(account: str) -> bool fails { Error } { StoreBackend.remove(account)? }
+    fn list() -> Vec<AccountInfo> fails { Error } { StoreBackend.list()? }
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        // Simulates an optimistic transaction retry: first invokes `change` with the old value (which picks .Save), then retries with `newer` (which picks .Keep).
+        let old = StoreBackend.load(account)?
+        let _ = change(old)
+        StoreBackend.save(account, newer)?
+        StoreBackend.update(account, change)?
+    }
+}
+
+test "cas_save_refreshed resets wrote_ours when a StoreBackend retries update callback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+        let newer = Token { access: Secret.new("concurrent-signin"), refresh: .Some(Secret.new("rt-new")), expires: .Some(future) }
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"ref-acc\",\"refresh_token\":\"rt-ref\",\"id_token\":\"stale-id-tok\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MinimalCustomStore(), RetryingUpdateBackend(newer), CoordinatedStore() } {
+                Store.save("a", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                let tok = token(prov, "a")?
+                // Must return concurrent-signin WITHOUT attaching the discarded refresh's id_token!
+                assert tok.access.reveal() == "concurrent-signin"
+                assert tok.id is .None
+            }
+        }?
+    }
+}
+
+test "secret_token_params values are redacted in Provider.Show and token endpoint error responses" {
+    let prov = Provider {
+        token_url: "https://idp.example.test/token",
+        client_id: "c1",
+        secret_token_params: [("client_assertion", Secret.new("jwt-secret-assertion-999"))],
+    }
+    let shown = std.text.show(prov)
+    assert shown.contains("client_assertion")
+    assert !shown.contains("jwt-secret-assertion-999")
+    assert shown.contains("<secret>")
+
+    let secs = collect_provider_secrets(prov, [])
+    defer wipe_str_vec(mut secs)
+    assert redact_text("echo jwt-secret-assertion-999 here", secs.view_of()) == "echo <secret> here"
+}

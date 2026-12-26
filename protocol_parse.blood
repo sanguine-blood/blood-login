@@ -208,9 +208,10 @@ priv fn parse_token_scopes(ks: [str], vs: [std.json.Value], secrets: [str]) -> V
     match json_obj_get(ks, vs, "scope") {
         .None => ()
         .Some(.Str { value }) => {
-            for part in value.split(" ") {
-                let clean = redact_text(part, secrets)
-                if !clean.is_empty() { scopes.push(clean) }
+            // Redact the full scope string before splitting so secrets containing ASCII spaces cannot evade redaction.
+            let redacted = redact_text(value, secrets)
+            for part in redacted.split(" ") {
+                if !part.is_empty() { scopes.push(part.clone()) }
             }
         }
         _ => fail Error.Protocol { detail: "token response scope must be a string" }

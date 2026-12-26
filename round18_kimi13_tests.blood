@@ -1,0 +1,82 @@
+/// Regression tests for Kimi 3.1-Pro Round 13 review findings.
+namespace login
+
+test "Provider.Show and AuthorizedConfig.Show redact secrets repeated in non-secret fields" {
+    let prov = Provider {
+        authorize_url: "https://idp.example/authorize?hint=dup-secret-1",
+        token_url: "https://idp.example/token",
+        client_id: "client-dup%2Dsecret%2D1",
+        client_secret: .Some(Secret.new("cs-repeat-99")),
+        scopes: ["read", "cs-repeat-99"],
+        redirect: Redirect { host: .Ip, ports: [], path: "/cb/dup-secret-1" },
+        authorize_params: [("resource", "dup-secret-1"), ("enc", "cs%2Drepeat%2D99")],
+        secret_token_params: [("client_assertion", Secret.new("dup-secret-1"))],
+    }
+    let shown = std.text.show(prov)
+    assert !shown.contains("dup-secret-1")
+    assert !shown.contains("dup%2Dsecret%2D1")
+    assert !shown.contains("cs-repeat-99")
+    assert !shown.contains("cs%2Drepeat%2D99")
+    assert shown.contains("<secret>")
+
+    let cfg = AuthorizedConfig {
+        provider: prov,
+        account: "acct-dup-secret-1",
+        origins: [Origin.parse("https://api.example.test")?],
+    }
+    let cfg_shown = std.text.show(cfg)
+    assert !cfg_shown.contains("dup-secret-1")
+    assert !cfg_shown.contains("cs-repeat-99")
+    assert cfg_shown.contains("<secret>")
+}
+
+test "browser and Attempt.start reject authorization URLs containing raw or percent-encoded provider secrets before Browser or Prompt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let cases: Vec<Provider> = [
+            // 1. Raw secret_token_params value duplicated in authorize_params.
+            Provider {
+                authorize_url: "https://idp.example/authorize",
+                token_url: "https://idp.example/token",
+                client_id: "c1",
+                authorize_params: [("resource", "secret-res-42")],
+                secret_token_params: [("client_assertion", Secret.new("secret-res-42"))],
+            },
+            // 2. Percent-encoded secret_token_params value in authorize_url query.
+            Provider {
+                authorize_url: "https://idp.example/authorize?r=secret%2Dres%2D42",
+                token_url: "https://idp.example/token",
+                client_id: "c1",
+                secret_token_params: [("client_assertion", Secret.new("secret-res-42"))],
+            },
+            // 3. client_secret duplicated in authorize_params.
+            Provider {
+                authorize_url: "https://idp.example/authorize",
+                token_url: "https://idp.example/token",
+                client_id: "c1",
+                client_secret: .Some(Secret.new("top-client-sec-77")),
+                authorize_params: [("hint", "top-client-sec-77")],
+            },
+        ]
+        for prov in cases {
+            let prompt_log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move prompt_log)
+            let res = provide { Browser.Never, RecordingPrompt(move prompt_log.share()) } {
+                try browser(prov, BrowserOptions { timeout_ms: 100u64 })
+            }
+            assert res is .Err(.InvalidConfig { detail })
+                && !detail.contains("secret-res-42")
+                && !detail.contains("top-client-sec-77")
+            let shown_count = prompt_log.with { m => m.with { mut l => l.steps.len() } }
+            assert shown_count == 0u64
+
+            match try Attempt.start(prov) {
+                .Ok(a) => {
+                    Attempt.close(move a)
+                    assert false
+                }
+                .Err(.InvalidConfig { .. }) => ()
+                .Err(_) => assert false
+            }
+        }
+    }
+}

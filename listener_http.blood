@@ -209,11 +209,21 @@ priv fn trim_http_ows(s: str) -> Option<str> {
     .Some(s[start..end].clone())
 }
 
-priv fn check_body_size_header(name: str, val: str, head_len: u64, app_name: str) -> Option<CallbackDecision> {
+priv fn check_body_size_header(
+    name: str,
+    val: str,
+    head_len: u64,
+    app_name: str,
+    mut seen_clen: bool,
+) -> Option<CallbackDecision> {
     if std.text.eq_ignore_ascii_case(name, "Transfer-Encoding") {
         return .Some(CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Transfer-Encoding is not accepted on callback requests.") })
     }
     if std.text.eq_ignore_ascii_case(name, "Content-Length") {
+        if seen_clen {
+            return .Some(CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Duplicate Content-Length header.") })
+        }
+        seen_clen = true
         let parsed: Option<u64> = try std.num.parse_u64(val)
         let .Some(clen) = parsed else {
             return .Some(CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Invalid Content-Length header.") })
@@ -228,6 +238,7 @@ priv fn check_body_size_header(name: str, val: str, head_len: u64, app_name: str
 priv fn parse_callback_headers_host(lines: [str], head_len: u64, app_name: str) -> Result<str, CallbackDecision> {
     let host_count: u64 = 0u64
     let host_val = ""
+    let seen_clen = false
     for i in 1u64..lines.len() {
         let line = lines[i]
         if line.is_empty() { break }
@@ -240,7 +251,7 @@ priv fn parse_callback_headers_host(lines: [str], head_len: u64, app_name: str) 
         let .Some(val) = trim_http_ows(kv.after) else {
             return .Err(CallbackDecision { response: callback_html_response(400u16, app_name, "Bad request", "Invalid HTTP header value.") })
         }
-        if check_body_size_header(kv.before, val, head_len, app_name) is .Some(dec) {
+        if check_body_size_header(kv.before, val, head_len, app_name, mut seen_clen) is .Some(dec) {
             return .Err(dec)
         }
         if std.text.eq_ignore_ascii_case(kv.before, "Host") {
@@ -261,11 +272,19 @@ priv fn has_bare_line_endings(lines: [str]) -> bool {
     false
 }
 
-priv fn callback_error_page_message(err: Error) -> str {
+priv fn redact_app_name_for_html(app_name: str, secrets: [str]) -> str {
+    let red = redact_text(app_name, secrets)
+    if !secrets.is_empty() && text_contains_secret(html_escape(red), secrets) {
+        return "<secret>"
+    }
+    red
+}
+
+priv fn callback_error_page_message(err: Error, secrets: [str]) -> str {
     match err {
         .Denied { .. } => "Authorization was denied. You may close this tab and return to your terminal."
         .OAuth { code, .. } => {
-            if code.contains("<secret>") {
+            if code.contains("<secret>") || (!secrets.is_empty() && text_contains_secret(html_escape(code), secrets)) {
                 "Sign-in failed. You may close this tab and return to your terminal."
             } else {
                 "Sign-in failed (${code}). You may close this tab and return to your terminal."
@@ -280,7 +299,7 @@ priv fn evaluate_callback_request(
     oversized: bool,
     expect: CallbackExpect,
 ) -> CallbackDecision {
-    let app_name = expect.app_name
+    let app_name = redact_app_name_for_html(expect.app_name, expect.secrets.view_of())
     if oversized {
         return CallbackDecision { response: callback_html_response(431u16, app_name, "Request too large", "This request exceeded the callback size limit.") }
     }
@@ -322,7 +341,7 @@ priv fn evaluate_callback_request(
             outcome: .Some(.Ok(code)),
         }
         .Some(.Err(err)) => CallbackDecision {
-            response: callback_html_response(400u16, app_name, "Sign-in failed", callback_error_page_message(err)),
+            response: callback_html_response(400u16, app_name, "Sign-in failed", callback_error_page_message(err, expect.secrets.view_of())),
             outcome: .Some(.Err(err)),
         }
     }

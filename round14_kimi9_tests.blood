@@ -1,0 +1,40 @@
+/// Regression tests for Kimi 3.1-Pro Round 9 review finding.
+namespace login
+
+test "device prompts reject raw and percent-encoded Provider.secret_token_params values in all prompt fields" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let cases: Vec<str> = [
+            // 1. Raw secret_token_params value echoed in verification_uri_complete.
+            "{\"device_code\":\"dc-1\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://idp.example/device\",\"verification_uri_complete\":\"https://idp.example/device?assertion=jwt-secret-123\",\"expires_in\":60}",
+            // 2. Percent-encoded secret_token_params value echoed in verification_uri_complete.
+            "{\"device_code\":\"dc-2\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://idp.example/device\",\"verification_uri_complete\":\"https://idp.example/device?assertion=jwt%2Dsecret%2D123\",\"expires_in\":60}",
+            // 3. Raw secret_token_params value echoed in verification_uri.
+            "{\"device_code\":\"dc-3\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://idp.example/device/jwt-secret-123\",\"expires_in\":60}",
+            // 4. Raw secret_token_params value echoed in user_code.
+            "{\"device_code\":\"dc-4\",\"user_code\":\"jwt-secret-123\",\"verification_uri\":\"https://idp.example/device\",\"expires_in\":60}",
+            // 5. Percent-encoded secret_token_params value echoed in user_code.
+            "{\"device_code\":\"dc-5\",\"user_code\":\"jwt%2Dsecret%2D123\",\"verification_uri\":\"https://idp.example/device\",\"expires_in\":60}",
+        ]
+        for body in cases {
+            with_scripted_server([
+                json_reply(200u16, body),
+            ]) { srv =>
+                let prov = Provider {
+                    token_url: srv.url("/token"),
+                    device_url: srv.url("/device"),
+                    client_id: "c1",
+                    secret_token_params: [("client_assertion", Secret.new("jwt-secret-123"))],
+                }
+                let log = std.sync.Shared.new_mutex(PromptLog {})
+                defer std.sync.Shared.release_mutex(move log)
+                let res = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                    std.sys.Clock.Test.reset()
+                    try device(prov)
+                }
+                assert res is .Err(.Protocol { detail }) && !detail.contains("jwt-secret-123")
+                let shown_count = log.with { m => m.with { mut l => l.steps.len() } }
+                assert shown_count == 0u64
+            }?
+        }
+    }
+}

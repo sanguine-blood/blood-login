@@ -10,16 +10,23 @@ struct CapturedRequest {
     body: str
 }
 
-fn CapturedRequest.header(req: CapturedRequest, name: str) -> Option<str> {
+fn CapturedRequest.headers_all(req: CapturedRequest, name: str) -> Vec<str> {
+    let out: Vec<str> = []
     for h in req.headers {
         if std.text.eq_ignore_ascii_case(h.0, name) {
-            return .Some(h.1.clone())
+            out.push(h.1.clone())
         }
     }
-    .None
+    out
 }
 
-fn CapturedRequest.form_param(req: CapturedRequest, wanted: str) -> Option<str> {
+fn CapturedRequest.header(req: CapturedRequest, name: str) -> Option<str> {
+    let all = req.headers_all(name)
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+fn CapturedRequest.form_params_all(req: CapturedRequest, wanted: str) -> Vec<str> {
+    let out: Vec<str> = []
     for part in req.body.split("&") {
         if part.is_empty() { continue }
         let .Ok(pair) = (try part.split_once("=")) else { continue }
@@ -28,10 +35,15 @@ fn CapturedRequest.form_param(req: CapturedRequest, wanted: str) -> Option<str> 
         if k == wanted {
             let v = ""
             std.enc.push_percent_decode_form_lossy(mut v, pair.after)
-            return .Some(v)
+            out.push(v)
         }
     }
-    .None
+    out
+}
+
+fn CapturedRequest.form_param(req: CapturedRequest, wanted: str) -> Option<str> {
+    let all = req.form_params_all(wanted)
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
 }
 
 /// One scripted response played by `ScriptedServer` for an incoming request.

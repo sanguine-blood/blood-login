@@ -1,0 +1,135 @@
+/// Regression tests for Kimi 3.1-Pro Round 7 review findings.
+namespace login
+
+test "FileStore rejects duplicate JSON keys including escape-equivalent account names without overwriting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-dupkeys-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 1. Literal duplicate account key must fail with Error.Store and never silently survive logout.
+        let p1 = tmp.join("dup_lit.json")?
+        let raw1 = "{\"login\":1,\"accounts\":{\"a\":{\"access_token\":\"acc-1\",\"refresh_token\":\"rt-1\"},\"a\":{\"access_token\":\"acc-2\",\"refresh_token\":\"rt-2\"}}}\n"
+        std.sys.Fs.write(p1, std.bytes.of_str(raw1))?
+        provide { FileStore(p1) } {
+            assert (try Store.load("a")) is .Err(.Store { path, .. }) && path == p1
+            assert (try Store.list()) is .Err(.Store { path, .. }) && path == p1
+            let prov = Provider { token_url: "http://127.0.0.1:1/token", revoke_url: "http://127.0.0.1:1/revoke", client_id: "c1" }
+            assert (try logout(prov, "a")) is .Err(.Store { path, .. }) && path == p1
+        }
+        assert (std.sys.Fs.read(p1)?.to_str() ?? "") == raw1
+
+        // 2. JSON escape-equivalent duplicate account key ("a" and "\u0061") must also fail with Error.Store.
+        let p2 = tmp.join("dup_esc.json")?
+        let raw2 = "{\"login\":1,\"accounts\":{\"a\":{\"access_token\":\"acc-1\",\"refresh_token\":\"rt-1\"},\"\\u0061\":{\"access_token\":\"acc-2\",\"refresh_token\":\"rt-2\"}}}\n"
+        std.sys.Fs.write(p2, std.bytes.of_str(raw2))?
+        provide { FileStore(p2) } {
+            assert (try Store.load("a")) is .Err(.Store { path, .. }) && path == p2
+            assert (try Store.remove("a")) is .Err(.Store { path, .. }) && path == p2
+        }
+        assert (std.sys.Fs.read(p2)?.to_str() ?? "") == raw2
+
+        // 3. Duplicate root or per-account keys must also fail with Error.Store.
+        let p3 = tmp.join("dup_root.json")?
+        std.sys.Fs.write(p3, std.bytes.of_str("{\"login\":1,\"login\":2,\"accounts\":{}}\n"))?
+        provide { FileStore(p3) } {
+            assert (try Store.list()) is .Err(.Store { path, .. }) && path == p3
+        }
+
+        let p4 = tmp.join("dup_field.json")?
+        std.sys.Fs.write(p4, std.bytes.of_str("{\"login\":1,\"accounts\":{\"a\":{\"access_token\":\"acc-1\",\"access_token\":\"acc-2\"}}}\n"))?
+        provide { FileStore(p4) } {
+            assert (try Store.load("a")) is .Err(.Store { path, .. }) && path == p4
+        }
+    }
+}
+
+test "device initiation errors redact Provider.secret_token_params values" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            json_reply(400u16, "{\"error\":\"invalid_request\",\"error_description\":\"rejected jwt-secret-init-42\"}"),
+        ]) { srv =>
+            let prov = Provider {
+                token_url: srv.url("/token"),
+                device_url: srv.url("/device"),
+                client_id: "c1",
+                secret_token_params: [("client_assertion", Secret.new("jwt-secret-init-42"))],
+            }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let res = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                try device(prov)
+            }
+            assert res is .Err(.OAuth { code: "invalid_request", description, .. })
+                && !description.contains("jwt-secret-init-42")
+                && description.contains("<secret>")
+        }?
+    }
+}
+
+priv layer FailBeforeCommitBackend(): StoreBackend needs { StoreBackend } {
+    fn load(account: str) -> Option<Token> fails { Error } { StoreBackend.load(account)? }
+    fn save(account: str, token: Token) fails { Error } { StoreBackend.save(account, token)? }
+    fn remove(account: str) -> bool fails { Error } { StoreBackend.remove(account)? }
+    fn list() -> Vec<AccountInfo> fails { Error } { StoreBackend.list()? }
+    fn update(_account: str, _change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        fail Error.Store { path: "custom", detail: "simulated write failure before commit" }
+    }
+}
+
+priv layer FailAfterCommitBackend(): StoreBackend needs { StoreBackend } {
+    fn load(account: str) -> Option<Token> fails { Error } { StoreBackend.load(account)? }
+    fn save(account: str, token: Token) fails { Error } { StoreBackend.save(account, token)? }
+    fn remove(account: str) -> bool fails { Error } { StoreBackend.remove(account)? }
+    fn list() -> Vec<AccountInfo> fails { Error } { StoreBackend.list()? }
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        let _ = StoreBackend.update(account, change)?
+        fail Error.Store { path: "custom", detail: "simulated ambiguous failure after commit" }
+    }
+}
+
+test "refresh CAS store failure revokes uncommitted rotated token but spares committed or unrotated tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+
+        // 1. Rotated refresh token + failure BEFORE commit -> MUST best-effort revoke orphaned rt-orphaned-2.
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"acc-2\",\"refresh_token\":\"rt-orphaned-2\",\"expires_in\":3600}"),
+            .Response { status: 200u16, headers: [], body: "" },
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            provide { MinimalCustomStore(), FailBeforeCommitBackend(), CoordinatedStore() } {
+                Store.save("a", Token { access: Secret.new("acc-1"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                assert (try token(prov, "a")) is .Err(.Store { .. })
+            }
+            let reqs = srv.requests()
+            assert reqs.len() == 2u64
+            assert reqs[1].target == "/revoke" && reqs[1].form_param("token") == .Some("rt-orphaned-2")
+        }?
+
+        // 2. Rotated refresh token + ambiguous failure AFTER commit -> MUST NOT revoke committed rt-committed-2.
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"acc-2\",\"refresh_token\":\"rt-committed-2\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            provide { MinimalCustomStore(), FailAfterCommitBackend(), CoordinatedStore() } {
+                Store.save("a", Token { access: Secret.new("acc-1"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                assert (try token(prov, "a")) is .Err(.Store { .. })
+                assert Store.load("a")? is .Some(t) && t.refresh is .Some(r) && r.reveal() == "rt-committed-2"
+            }
+            assert srv.request_count() == 1u64
+        }?
+
+        // 3. Non-rotating refresh + failure BEFORE commit -> MUST NOT revoke prior rt-1.
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"acc-2\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            provide { MinimalCustomStore(), FailBeforeCommitBackend(), CoordinatedStore() } {
+                Store.save("a", Token { access: Secret.new("acc-1"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                assert (try token(prov, "a")) is .Err(.Store { .. })
+            }
+            assert srv.request_count() == 1u64
+        }?
+    }
+}

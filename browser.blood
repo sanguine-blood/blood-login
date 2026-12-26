@@ -144,11 +144,38 @@ pub layer Browser.System: Browser needs { std.sys.Env, std.sys.Process } {
 
 priv struct AttemptShared {
     priv exchanging: bool = false
+    priv listening: bool = false
     priv outcome: Option<Result<Token, Error>> = .None
+    priv wait_queue: Vec<std.sync.Sink<()>> = []
+}
+
+priv enum AttemptWaitMode {
+    Done { result: Result<Token, Error> },
+    Exchanging,
+    Queued,
+    Listen,
+}
+
+priv fn drain_wait_sinks(move wakes: Vec<std.sync.Sink<()>>, notify: bool) {
+    wakes.drain_with { move s =>
+        if notify { let _ = s.try_send(()) }
+        std.sync.Sink.release(move s)
+    }
+}
+
+priv fn attempt_wake_queued(a: Attempt, release_listener: bool) {
+    let wakes = Vec.new_linear<std.sync.Sink<()>>()
+    a.shared.with { mut st =>
+        if release_listener { st.listening = false }
+        let old = std.mem.replace(mut st.wait_queue, Vec.new_linear<std.sync.Sink<()>>())
+        old.drain_with { move s => wakes.push_linear(move s) }
+    }
+    drain_wait_sinks(move wakes, true)
 }
 
 /// Step-by-step browser login flow for programs with their own interface.
 /// Does not open a browser or show a prompt, so it needs neither `Browser` nor `Prompt`.
+/// Linear via its owned sync handles (must be closed with `Attempt.close(move attempt)`) while remaining `Shareable` so one task can `wait` while another calls `redeem`.
 pub struct Attempt {
     priv listener: CallbackListener
     priv provider: Provider
@@ -161,6 +188,82 @@ pub struct Attempt {
     priv finished: std.sync.WaitFlag
 }
 
+priv fn authorize_inputs_contain_secret(provider: Provider, secrets: [str]) -> bool {
+    // Only secrets containing `%` can legitimately match newly introduced `%HH` escapes from `percent_component` (avoiding false positives like `"2"` matching `%2F` for `"/"`).
+    let pct_secrets: Vec<str> = []
+    defer wipe_str_vec(mut pct_secrets)
+    for s in secrets {
+        if s.contains("%") { pct_secrets.push(s.clone()) }
+    }
+    let has_pct = !pct_secrets.is_empty()
+    if text_contains_secret(provider.authorize_url, secrets)
+        || text_contains_secret(provider.client_id, secrets)
+        || text_contains_secret(provider.redirect.path, secrets)
+    {
+        return true
+    }
+    if has_pct {
+        let enc_client_id = percent_component(provider.client_id)
+        let enc_path = percent_component(provider.redirect.path)
+        defer std.text.zeroize(mut enc_client_id)
+        defer std.text.zeroize(mut enc_path)
+        if text_contains_secret(enc_client_id, pct_secrets.view_of())
+            || text_contains_secret(enc_path, pct_secrets.view_of())
+        {
+            return true
+        }
+    }
+    for port in provider.redirect.ports {
+        if text_contains_secret(std.text.show(port.to_u64()), secrets) {
+            return true
+        }
+    }
+    if !provider.scopes.is_empty() {
+        let joined_scopes = std.text.join(provider.scopes, " ")
+        defer std.text.zeroize(mut joined_scopes)
+        if text_contains_secret(joined_scopes, secrets) {
+            return true
+        }
+        if has_pct {
+            let enc_scopes = percent_component(joined_scopes)
+            defer std.text.zeroize(mut enc_scopes)
+            if text_contains_secret(enc_scopes, pct_secrets.view_of()) {
+                return true
+            }
+        }
+    }
+    if !provider.authorize_params.is_empty() {
+        let raw_params = ""
+        let enc_params = ""
+        defer std.text.zeroize(mut raw_params)
+        defer std.text.zeroize(mut enc_params)
+        for i in 0u64..provider.authorize_params.len() {
+            let p = provider.authorize_params[i]
+            if text_contains_secret(p.0, secrets) || text_contains_secret(p.1, secrets) {
+                return true
+            }
+            if i > 0u64 {
+                raw_params.push("&")
+                if has_pct { enc_params.push("&") }
+            }
+            raw_params.push(p.0)
+            raw_params.push("=")
+            raw_params.push(p.1)
+            if has_pct {
+                enc_params.push(percent_component(p.0))
+                enc_params.push("=")
+                enc_params.push(percent_component(p.1))
+            }
+        }
+        if text_contains_secret(raw_params, secrets)
+            || (has_pct && text_contains_secret(enc_params, pct_secrets.view_of()))
+        {
+            return true
+        }
+    }
+    false
+}
+
 /// Binds the loopback callback listener and prepares the authorization URL.
 pub fn Attempt.start(provider: Provider, options: BrowserOptions = BrowserOptions {}) -> Attempt needs { std.sys.Net, std.sys.Random } fails { Error } {
     validate_provider_urls(provider)?
@@ -168,6 +271,13 @@ pub fn Attempt.start(provider: Provider, options: BrowserOptions = BrowserOption
         fail Error.InvalidConfig { detail: "authorize_url must not be empty" }
     }
     let pkce = generate_pkce()?
+    let ver_str = pkce.verifier.reveal()
+    defer std.text.zeroize(mut ver_str)
+    let auth_secrets = collect_provider_secrets(provider, [ver_str.clone()])
+    defer wipe_str_vec(mut auth_secrets)
+    if authorize_inputs_contain_secret(provider, auth_secrets.view_of()) {
+        fail Error.InvalidConfig { detail: "authorization URL contains provider secret" }
+    }
     let state = generate_state()?
     let listener = callback_bind(provider.redirect)?
     let auth_url = match try authorize_url(provider, listener.redirect_uri, pkce, state) {
@@ -205,12 +315,26 @@ pub fn Attempt.port(a: Attempt) -> u16 {
     a.listener.port
 }
 
+priv fn attempt_wait_finished(a: Attempt) -> Token fails { Error } {
+    let _ = a.finished.wait_cancel(.None)
+    if std.tasks.scope_cancelled() {
+        fail Error.Cancelled
+    }
+    let saved = a.shared.with { mut st => st.outcome.clone() }
+    match saved {
+        .Some(res) => res?
+        .None => fail Error.Cancelled
+    }
+}
+
 /// Runs the single token exchange for `a` so concurrent `wait` and `redeem` share one exchange and one result.
 priv fn attempt_finish(
     a: Attempt,
     move code_res: Result<Secret, Error>,
-    wake_waiter: bool,
 ) -> Token needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    if std.tasks.scope_cancelled() {
+        fail Error.Cancelled
+    }
     let should_run = a.shared.with { mut st =>
         if st.outcome is .Some(_) || st.exchanging {
             false
@@ -220,11 +344,10 @@ priv fn attempt_finish(
         }
     }
     if should_run {
-        if wake_waiter {
-            // Wake any concurrent `wait()` only AFTER claiming exchange ownership so a cancelled `wait()` cannot race and poison this exchange.
-            let _ = a.wake.try_send(code_res.clone())
-        }
-        // Shield the single-use code exchange (bounded by `token_timeout_ms`) so cancelling one waiter does not poison concurrent or subsequent uncancelled `redeem`/`wait` calls.
+        // Close `a.wake` and wake any queued `wait()` callers AFTER claiming exchange ownership so all concurrent `wait()` tasks move to `attempt_wait_finished` without hanging.
+        std.sync.Channel.close(a.wake)
+        attempt_wake_queued(a, false)
+        // Shield the single-use code exchange (bounded by `token_timeout_ms`) so cancelling one waiter does not poison concurrent or subsequent uncancelled `redeem`/`wait` calls; `defer` runs with parent cancellation masked so the inner `scope` starts uncancelled.
         let final_res: Result<Token, Error> = .Err(.Cancelled)
         {
             defer {
@@ -246,41 +369,64 @@ priv fn attempt_finish(
         return final_res?
     }
     // Wait for the winner's exchange to finish.
-    let _ = a.finished.wait_cancel(.None)
-    if std.tasks.scope_cancelled() {
-        fail Error.Cancelled
-    }
-    let saved = a.shared.with { mut st => st.outcome.clone() }
-    match saved {
-        .Some(res) => res?
-        .None => fail Error.Cancelled
-    }
+    attempt_wait_finished(a)?
 }
 
 /// Waits for the loopback callback (or a concurrent `redeem` call) and exchanges the code for a `Token`.
 pub fn Attempt.wait(a: Attempt) -> Token needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Error } {
-    if a.shared.with({ mut st => st.outcome.clone() }) is .Some(res) {
-        return res?
-    }
-    let ver_str = a.pkce.verifier.reveal()
-    defer std.text.zeroize(mut ver_str)
-    let cb_secrets = collect_provider_secrets(a.provider, [ver_str.clone()])
-    defer wipe_str_vec(mut cb_secrets)
-    let code_res = try callback_wait(
-        a.listener,
-        a.state,
-        a.provider.issuer,
-        a.options.app_name,
-        a.options.timeout_ms,
-        a.wake,
-        a.provider.require_iss,
-        cb_secrets,
-    )
-    // Local wait timeouts or scope cancellations must NOT seal `Attempt`, so a later `Attempt.redeem` can still succeed.
-    match code_res {
-        .Err(.Cancelled) => fail Error.Cancelled
-        .Err(.TimedOut { detail }) => fail Error.TimedOut { detail: detail.clone() }
-        _ => attempt_finish(a, move code_res, false)?
+    loop {
+        if std.tasks.scope_cancelled() {
+            fail Error.Cancelled
+        }
+        let turn_ch = std.sync.Channel.new<()>(1u64)
+        defer std.sync.Channel.release(move turn_ch)
+        let mode: AttemptWaitMode = a.shared.with { mut st =>
+            if st.outcome is .Some(res) {
+                .Done { result: res.clone() }
+            } else if st.exchanging {
+                .Exchanging
+            } else if st.listening {
+                st.wait_queue.push_linear(move turn_ch.sink())
+                .Queued
+            } else {
+                st.listening = true
+                .Listen
+            }
+        }
+        match move mode {
+            .Done { result } => return result?
+            .Exchanging => return attempt_wait_finished(a)?
+            .Queued => {
+                if (try turn_ch.recv()) is .Err(_) && std.tasks.scope_cancelled() {
+                    fail Error.Cancelled
+                }
+            }
+            .Listen => {
+                let ver_str = a.pkce.verifier.reveal()
+                defer std.text.zeroize(mut ver_str)
+                let cb_secrets = collect_provider_secrets(a.provider, [ver_str.clone()])
+                defer wipe_str_vec(mut cb_secrets)
+                let waited = {
+                    defer attempt_wake_queued(a, true)
+                    callback_wait_outcome(
+                        a.listener,
+                        a.state,
+                        a.provider.issuer,
+                        a.options.app_name,
+                        a.options.timeout_ms,
+                        a.wake,
+                        a.provider.require_iss,
+                        cb_secrets,
+                    )
+                }
+                // Local listener errors, timeouts, and cancellations must NOT seal `Attempt`, so a later `Attempt.redeem` (or another queued `wait`) can still succeed.
+                match move waited {
+                    .LocalError { error } => fail error
+                    .WakeClosed => return attempt_wait_finished(a)?
+                    .Remote { result } => return attempt_finish(a, move result)?
+                }
+            }
+        }
     }
 }
 
@@ -328,7 +474,7 @@ pub fn Attempt.redeem(a: Attempt, callback_url: str) -> Token needs { http.Clien
     let .Some(code_res) = evaluate_callback_query(query, a.state, a.provider.issuer, a.provider.require_iss, cb_secrets.view_of()) else {
         fail Error.Protocol { detail: "callback URL state does not match this login" }
     }
-    attempt_finish(a, move code_res, true)?
+    attempt_finish(a, move code_res)?
 }
 
 /// Closes the loopback listener and releases resources held by `a`.
@@ -336,7 +482,8 @@ pub fn Attempt.close(move a: Attempt) needs { std.sys.Net } {
     let Attempt { listener, wake, shared, finished, .. } = move a
     callback_close(move listener)
     std.sync.Channel.release(move wake)
-    let _ = std.sync.Mutex.into_inner(move shared)
+    let inner = std.sync.Mutex.into_inner(move shared)
+    drain_wait_sinks(move inner.wait_queue, false)
     std.sync.WaitFlag.close(move finished)
 }
 

@@ -65,6 +65,16 @@ test "stale probe.lock inside a read-only 0500 directory still fails check_writa
     }
 }
 
+priv layer FailingUpdateBackend(): StoreBackend needs { StoreBackend } {
+    fn load(account: str) -> Option<Token> fails { Error } { StoreBackend.load(account)? }
+    fn save(account: str, token: Token) fails { Error } { StoreBackend.save(account, token)? }
+    fn remove(account: str) -> bool fails { Error } { StoreBackend.remove(account)? }
+    fn list() -> Vec<AccountInfo> fails { Error } { StoreBackend.list()? }
+    fn update(_account: str, _change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        fail Error.Store { path: "<injected>", detail: "simulated crash before atomic commit" }
+    }
+}
+
 test "rejected refresh token is still cached as dead when mark_dead_if_unchanged update fails" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
         let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
@@ -73,7 +83,7 @@ test "rejected refresh token is still cached as dead when mark_dead_if_unchanged
             json_reply(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"second call must not happen\"}"),
         ]) { srv =>
             let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
-            provide { MemoryStore(), FailingUpdateStore(), CoordinatedStore() } {
+            provide { MinimalCustomStore(), FailingUpdateBackend(), CoordinatedStore() } {
                 Store.save("a", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-fail-upd")), expires: .Some(expired) })?
                 let r1 = try token(prov, "a")
                 let r2 = try token(prov, "a")
