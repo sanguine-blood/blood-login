@@ -5,10 +5,12 @@
 ### Changed
 
 - Updated the workspace and its locked dependencies to Blood 0.0.23.
+- Switched OAuth field encoding and callback page escaping to Blood's `std.url` and `html` helpers.
 
 ### Fixed
 
 - Device polling now advances the supplied test clock on the first wait, preventing an extra token request near expiry after a timeout or `slow_down`.
+- Authorization URLs keep `response_type` separate when the last provider query value ends in a literal `?`.
 
 ## 0.1.0 - 2026-12-25
 

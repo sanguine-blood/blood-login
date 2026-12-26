@@ -2,25 +2,7 @@
 namespace login
 
 priv fn html_escape(text: str) -> str {
-    let clean = sanitize_text(text)
-    let out = std.bytes.Bytes.with_capacity(clean.len())
-    for i in 0u64..clean.len() {
-        let b = clean.byte(i)
-        if b == '&' {
-            out.push_str("&amp;")
-        } else if b == '<' {
-            out.push_str("&lt;")
-        } else if b == '>' {
-            out.push_str("&gt;")
-        } else if b == '"' {
-            out.push_str("&quot;")
-        } else if b == '\'' {
-            out.push_str("&#39;")
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.to_str() ?? ""
+    html.escape_text(sanitize_text(text))
 }
 
 priv fn callback_html_response(status: u16, app_name: str, title: str, message: str) -> str {
