@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- Updated the workspace and its locked dependencies to Blood 0.0.23.
+
+### Fixed
+
+- Device polling now advances the supplied test clock on the first wait, preventing an extra token request near expiry after a timeout or `slow_down`.
+
 ## 0.1.0 - 2026-12-25
 
 Tested with Blood 0.0.22.

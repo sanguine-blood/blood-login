@@ -14,6 +14,8 @@ blood test                  # also with --release, --asan and --tsan
 
 A change is finished when `scripts/gates.sh` passes. `blood check` does not lower code, so it misses what `blood test` finds. `PATH` needs `$HOME/.blood/bin` and `$HOME/.local/bin`.
 
+After changing the toolchain pin in `workspace.blood`, run `blood pkg update` and commit the regenerated `package.lock` with the pin. Check that the `.Blood` dependencies resolve to the matching release tag and review any changes to transitive dependencies or capabilities before running the gates.
+
 ## Layout
 
 - `types.blood` defines `Secret` (constant-time equality, `<secret>` in `Show`), `Provider`, `Redirect`, `Token`, `AccountInfo`, `StoreAction`, and `Error`.
@@ -37,7 +39,7 @@ A change is finished when `scripts/gates.sh` passes. `blood check` does not lowe
 - Text from outside (server error codes, descriptions, scopes, account names, app names) passes through `sanitize_text` or `redact_text` (stripping control and bidirectional formatting characters) and HTML escaping on listener pages.
 - Reject reserved form names in endpoint queries after form decoding. Accept at most one `scope` across public and confidential token form parameters while allowing repeated `resource` fields. On successful token responses, explicit errors and recognized error codes take precedence over tokens. Ignore unrelated `code` extensions. An omitted scope inherits the requested scope or, on refresh without a scope request, the stored grant.
 - Each `Attempt.wait` has one callback deadline including queue time. Keep the wake receiver alive across local cancellations and timeouts. The callback page acknowledges receipt while the terminal reports the exchange result.
-- Device polls respect the full interval even near expiry. Increase the delay on every timeout or stop at the backoff cap. HTTP 428 must not mask terminal OAuth errors.
+- Device polls respect the full interval even near expiry. Keep live waits cancellable and advance the supplied clock for controlled waits. Blood's VM wait clock and `Clock.Test` can start at zero and advance independently. Increase the delay on every timeout or stop at the backoff cap. HTTP 428 must not mask terminal OAuth errors.
 - Only a `GET` for the exact redirect path with a single matching `Host` header and matching `state` can end the wait for the browser (returning an error if `iss`, `error`, or `code` validation fails). Everything else gets an escaped error page and changes nothing.
 - One refresh at a time for each account, across tasks and processes. Once begun it runs to its end inside a shielded scope and is stored with a full-`Token` CAS check, even if its caller was cancelled, because a rotating server may have already invalidated the old refresh token.
 - Uncancelled followers waiting on a leader that was cancelled before starting the network request retry instead of failing with `Error.Cancelled`. Propagate transport cancellation to every caller without replaying the POST. Commit rotated credentials even when the access token expires before delivery and return `Error.TimedOut` in that case. A `renew` follower accepts a leader's result matching `refused` only when the leader genuinely refreshed and committed that exact `refused` token (e.g. a non-rotating server returning the same access token); otherwise it retries.
