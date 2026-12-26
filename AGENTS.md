@@ -16,6 +16,8 @@ A change is finished when `scripts/gates.sh` passes. `blood check` does not lowe
 
 After changing the toolchain pin in `workspace.blood`, run `blood pkg update` and commit the regenerated `package.lock` with the pin. Check that the `.Blood` dependencies resolve to the matching release tag and review any changes to transitive dependencies or capabilities before running the gates.
 
+For releases, tag the verified release commit with an annotated `v<version>` tag. Each GitHub release includes `SHA256SUMS` and archives for macOS ARM64, Linux ARM64 and Linux x86-64. Each archive contains the tagged source under `src/`, both compiled examples under `bin/`, Blood's license notices and a short guide. Smoke-test the packaged examples with synthetic data, verify downloaded artifacts against the checksums and check the README install example against the public tag.
+
 ## Layout
 
 - `types.blood` defines `Secret` (constant-time equality, `<secret>` in `Show`), `Provider`, `Redirect`, `Token`, `AccountInfo`, `StoreAction`, and `Error`.

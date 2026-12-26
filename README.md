@@ -6,14 +6,14 @@ HTTP goes through `http.Client`, so a program can run `login` over `http.Client.
 
 ## Install
 
-Copy the dependencies and the grants to your `package.blood` and run `blood pkg lock`. In a workspace the grants belong in `workspace.blood`.
+Use Blood 0.0.23. Copy the dependencies and the grants to your `package.blood` and run `blood pkg lock`. In a workspace the grants belong in `workspace.blood`.
 
 ```blood
 Package {
     name: "demo"
     entry: "demo.main"
     deps: [
-        Dep { name: "login", source: .Git { url: "github:sanguine-blood/blood-login@v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "login", source: .Git { url: "github:sanguine-blood/blood-login@v0.1.1" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [

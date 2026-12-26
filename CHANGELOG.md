@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.1 - 2026-12-26
+
+Tested with Blood 0.0.23.
+
 ### Changed
 
 - Updated the workspace and its locked dependencies to Blood 0.0.23.
