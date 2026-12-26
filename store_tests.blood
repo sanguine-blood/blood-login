@@ -1,0 +1,294 @@
+/// Stage 1 tests for Store and FileStore (criterion 12 and secret redaction).
+namespace login
+
+priv fn sample_token(access: str, refresh: Option<str>, expires: Option<std.time.Timestamp>) -> Token {
+    Token {
+        access: Secret.new(access),
+        refresh: match refresh {
+            .Some(r) => .Some(Secret.new(r))
+            .None => .None
+        },
+        id: .Some(Secret.new("id-token-must-never-be-stored")),
+        kind: "Bearer",
+        scopes: ["repo", "read:user"],
+        expires,
+    }
+}
+
+test "FileStore creates 0700 parent dir and 0600 file, omits id_token, and tightens loose file mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-store-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("private-dir")?
+        let path = std.path.join(dir, "tokens.json")
+        let exp = std.time.parse_rfc3339("2026-12-24T07:00:00Z")?
+        provide { FileStore(path) } {
+            assert Store.load("github")? is .None
+            Store.save("github", sample_token("acc-secret-1", .Some("ref-secret-1"), .Some(exp)))?
+            let dir_st = std.sys.Fs.lstat(dir)?
+            assert (dir_st.mode & 0o777u16) == 0o700u16
+            let file_st = std.sys.Fs.lstat(path)?
+            assert (file_st.mode & 0o777u16) == 0o600u16
+
+            let raw = std.sys.Fs.read_text(path)?
+            assert !raw.contains("id-token-must-never-be-stored")
+            assert raw.contains("\"login\":1") || raw.contains("\"login\": 1")
+            assert raw.contains("2026-12-24T07:00:00Z")
+
+            let loaded = Store.load("github")?
+            assert loaded is .Some(t) && t.access.reveal() == "acc-secret-1"
+            assert loaded is .Some(t) && t.refresh == .Some(Secret.new("ref-secret-1"))
+            assert loaded is .Some(t) && t.id is .None
+            assert loaded is .Some(t) && t.scopes == ["repo", "read:user"]
+            assert loaded is .Some(t) && t.expires == .Some(exp)
+
+            let accounts = Store.list()?
+            assert accounts.len() == 1u64
+            assert accounts[0].name == "github" && accounts[0].has_refresh
+            let list_text = std.text.show(accounts)
+            assert !list_text.contains("acc-secret-1") && !list_text.contains("ref-secret-1")
+
+            // Loosen mode to 0644 and confirm next save restores 0600.
+            let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 0o644u32)?
+            assert (std.sys.Fs.lstat(path)?.mode & 0o777u16) == 0o644u16
+            Store.save("github", sample_token("acc-secret-2", .Some("ref-secret-2"), .Some(exp)))?
+            assert (std.sys.Fs.lstat(path)?.mode & 0o777u16) == 0o600u16
+        }
+    }
+}
+
+test "FileStore golden file round-trips and preserves unknown top-level and per-account members" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-golden-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("auth.json")?
+        let golden = "{\n  \"login\": 1,\n  \"future_top\": {\"keep\": true},\n  \"accounts\": {\n    \"github\": {\n      \"access_token\": \"gh-acc-1\",\n      \"refresh_token\": \"gh-ref-1\",\n      \"token_type\": \"bearer\",\n      \"scope\": \"repo\",\n      \"expires_at\": \"2026-12-24T07:00:00Z\",\n      \"extra_field\": [1, 2, 3]\n    }\n  }\n}\n"
+        std.sys.write_text(path, golden)?
+        provide { FileStore(path) } {
+            let loaded = Store.load("github")?
+            assert loaded is .Some(t)
+                && t.access.reveal() == "gh-acc-1"
+                && t.refresh == .Some(Secret.new("gh-ref-1"))
+                && t.kind == "Bearer"
+                && t.scopes == ["repo"]
+                && t.expires == .Some(std.time.parse_rfc3339("2026-12-24T07:00:00Z")?)
+
+            // Update github and add another account: unknown members must survive.
+            Store.save("github", Token {
+                access: Secret.new("gh-acc-2"),
+                refresh: .Some(Secret.new("gh-ref-2")),
+                scopes: ["repo"],
+                expires: .Some(std.time.parse_rfc3339("2026-12-25T07:00:00Z")?),
+            })?
+            Store.save("other", Token { access: Secret.new("other-acc") })?
+
+            let raw = std.sys.Fs.read_text(path)?
+            assert raw.contains("\"future_top\"")
+            assert raw.contains("\"keep\":true") || raw.contains("\"keep\": true")
+            assert raw.contains("\"extra_field\"")
+            assert raw.contains("gh-acc-2")
+            assert raw.contains("other-acc")
+        }
+    }
+}
+
+test "FileStore refuses damaged files and unknown format versions with path and never overwrites them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-bad-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bad_cases: Vec<(str, str)> = [
+            ("damaged.json", "{not valid json"),
+            ("missing_version.json", "{\"accounts\":{}}"),
+            ("wrong_version.json", "{\"login\":2,\"accounts\":{}}"),
+            ("old_sanguine.json", "{\"openai-codex\":{\"access_token\":\"old\"}}"),
+            ("bad_accounts.json", "{\"login\":1,\"accounts\":[]}"),
+        ]
+        for (name, content) in bad_cases {
+            let path = tmp.join(name)?
+            std.sys.write_text(path, content)?
+            provide { FileStore(path) } {
+                let r1 = try Store.load("a")
+                assert r1 is .Err(.Store { path: ep, .. }) && ep == path
+                let r2 = try Store.save("a", Token { access: Secret.new("new") })
+                assert r2 is .Err(.Store { path: ep, .. }) && ep == path
+                let r3 = try Store.remove("a")
+                assert r3 is .Err(.Store { path: ep, .. }) && ep == path
+                let r4 = try Store.list()
+                assert r4 is .Err(.Store { path: ep, .. }) && ep == path
+            }
+            // Original damaged file must never have been overwritten.
+            assert std.sys.Fs.read_text(path)? == content
+        }
+    }
+}
+
+test "FileStore preserves symlinks including dangling symlinks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-link-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target = tmp.join("real.json")?
+        let link = tmp.join("auth.json")?
+        std.sys.Fs.symlink("real.json", link)?
+        provide { FileStore(link) } {
+            Store.save("acct", Token { access: Secret.new("tok-link-1") })?
+            assert std.sys.Fs.lstat(link)?.kind == .Symlink
+            assert std.sys.Fs.read_link(link)? == "real.json"
+            assert (std.sys.Fs.lstat(target)?.mode & 0o777u16) == 0o600u16
+            assert Store.load("acct")? is .Some(t) && t.access.reveal() == "tok-link-1"
+        }
+    }
+}
+
+test "FileStore supports arbitrary account names and atomic update" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-names-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("auth.json")?
+        provide { FileStore(path) } {
+            for name in ["../escape", "a/b/c", "with spaces & symbols!", ""] {
+                Store.save(name, Token { access: Secret.new("acc-$name") })?
+                assert Store.load(name)? is .Some(t) && t.access.reveal() == "acc-$name"
+            }
+            // Atomic update: Save, Keep, Remove.
+            let saved = Store.update("../escape", { cur =>
+                assert cur is .Some(t) && t.access.reveal() == "acc-../escape"
+                .Save { token: Token { access: Secret.new("updated-1") } }
+            })?
+            assert saved is .Some(t) && t.access.reveal() == "updated-1"
+
+            let kept = Store.update("../escape", { _cur => .Keep })?
+            assert kept is .Some(t) && t.access.reveal() == "updated-1"
+
+            let removed = Store.update("../escape", { _cur => .Remove })?
+            assert removed is .None
+            assert Store.load("../escape")? is .None
+        }
+    }
+}
+
+priv fn record_unit_res(box: std.sync.Mutex<Option<Result<(), Error>>>, move r: Result<(), Error>) {
+    box.with { mut o => o = .Some(move r) }
+}
+
+test "FileStore serializes concurrent writers across tasks and processes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-conc-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("auth.json")?
+        provide { FileStore(path) } {
+            // Concurrent task writers.
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), Error>>()
+                for i in 0u64..8u64 {
+                    let idx = i
+                    tasks.push_linear(fork {
+                        Store.save("task-$idx", Token { access: Secret.new("val-$idx") })?
+                    })
+                }
+                tasks.drain_with { move t =>
+                    let res = std.tasks.Task.join(move t)
+                    assert res is .Ok(_)
+                }
+            }
+            for i in 0u64..8u64 {
+                assert Store.load("task-$i")? is .Some(t) && t.access.reveal() == "val-$i"
+            }
+
+            // Cross-process lock and concurrent-writer test: a second OS process acquires `<path>.lock`, signals readiness over a loopback socket, receives our go byte, reads and updates `auth.json` atomically to add `"proc-writer-acct"`, and unlocks while Blood concurrently saves `"after-proc"`. Both updates must survive cleanly.
+            let lock_path = "${path}.lock"
+            let sig_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+            let sig_port = match try std.sys.Net.local_port(sig_listener) {
+                .Ok(p) => p
+                .Err(e) => {
+                    srv_fd_close(move sig_listener)
+                    fail e
+                }
+            }
+            defer srv_fd_close(move sig_listener)
+            let _ = try std.sys.Net.set_nonblocking(sig_listener, true)
+            let py = "import fcntl, json, os, socket, sys\nstore_p, lock_p, port = sys.argv[1], sys.argv[2], int(sys.argv[3])\nfd = os.open(lock_p, os.O_RDWR | os.O_CREAT, 0o600)\nfcntl.flock(fd, fcntl.LOCK_EX)\ns = socket.create_connection(('127.0.0.1', port))\ns.recv(1)\ns.close()\nwith open(store_p, 'r') as f: doc = json.load(f)\ndoc['accounts']['proc-writer-acct'] = {'access_token': 'from-other-proc', 'token_type': 'Bearer'}\ntmp_p = store_p + '.pytmp'\ntfd = os.open(tmp_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\nos.write(tfd, (json.dumps(doc) + '\\n').encode())\nos.fsync(tfd)\nos.close(tfd)\nos.replace(tmp_p, store_p)\nfcntl.flock(fd, fcntl.LOCK_UN)\nos.close(fd)\n"
+            scope {
+                let holder = fork {
+                    let cmd = std.sys.command("python3")
+                    cmd.args = ["-c", py.clone(), path.clone(), lock_path.clone(), std.text.show(sig_port)]
+                    let _ = try std.sys.Process.run_status(cmd)
+                }
+                // Wait on the socket event for the child process to hold the lock.
+                assert srv_ready(sig_listener, .Readable)
+                let sig_conn = try std.sys.Net.accept_nonblocking(sig_listener)
+                let conn_ok = match move sig_conn {
+                    .Ok(conn) => {
+                        defer srv_fd_close(move conn)
+                        // Cancellation while waiting for the lock must cause Store.save itself to fail with Error.Cancelled promptly.
+                        let inner_cancel = std.sync.Mutex.new<Option<Result<(), Error>>>(.None)
+                        defer { let _ = std.sync.Mutex.into_inner(move inner_cancel) }
+                        let did_timeout = try {
+                            with_timeout(std.time.millis(120)) {
+                                let r = try Store.save("cancel-acct", Token { access: Secret.new("v") })
+                                record_unit_res(inner_cancel, move r)
+                                false
+                            }
+                        } catch {
+                            std.tasks.Timeout {} => true
+                        }
+                        assert did_timeout && inner_cancel.with { mut o => o is .Some(.Err(.Cancelled)) }
+
+                        // Start a real save that waits for the other process to finish its atomic write and unlock.
+                        let writer = fork {
+                            try Store.save("after-proc", Token { access: Secret.new("proc-ok") })
+                        }
+                        let _ = srv_send_all(conn, b"g")
+                        let wres = std.tasks.Task.join_ok(move writer)
+                        wres is .Ok(_)
+                    }
+                    .Err(_) => false
+                }
+                std.tasks.Task.join_ok(move holder)
+                assert conn_ok
+            }
+            assert Store.load("after-proc")? is .Some(t) && t.access.reveal() == "proc-ok"
+            assert Store.load("proc-writer-acct")? is .Some(t2) && t2.access.reveal() == "from-other-proc"
+            assert (std.sys.Fs.lstat(path)?.mode & 0o777u16) == 0o600u16
+        }
+    }
+}
+
+test "FileStore leaves the prior record whole if a crash leaves a partial temp file behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-crash-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("auth.json")?
+        let partial_tmp = tmp.join(".auth.json.blood-tmp-99999-1")?
+        provide { FileStore(path) } {
+            Store.save("acct", Token { access: Secret.new("old-good"), refresh: .Some(Secret.new("rt-good")) })?
+            // Simulate a crash mid-write leaving a truncated sibling temporary file.
+            std.sys.write_text(partial_tmp, "{\"login\":1,\"accounts\":{\"acct\":{\"access_token\":\"tru")?
+            let loaded = Store.load("acct")?
+            assert loaded is .Some(t) && t.access.reveal() == "old-good" && t.refresh == .Some(Secret.new("rt-good"))
+            // Subsequent saves still succeed atomically.
+            Store.save("acct", Token { access: Secret.new("new-good"), refresh: .Some(Secret.new("rt-2")) })?
+            assert Store.load("acct")? is .Some(t) && t.access.reveal() == "new-good"
+        }
+    }
+}
+
+test "FileStore rejects a rewrite exceeding its read limit and leaves the old file intact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-review-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("accounts.json")?
+        let pad = std.text.repeat("A", 16_777_000u64)
+        let original = "{\"login\":1,\"pad\":\"$pad\",\"accounts\":{\"a\":{\"access_token\":\"old\"}}}"
+        std.sys.write_text(sp, original)?
+        provide { FileStore(sp) } {
+            assert Store.load("a")? is .Some(_)
+            let saved = try Store.save("b", Token { access: Secret.new(std.text.repeat("B", 256u64)) })
+            let loaded = try Store.load("a")
+            assert saved is .Err(.Store { path, .. }) && path == sp
+            assert loaded is .Ok(.Some(t)) && t.access.reveal() == "old"
+            assert std.sys.Fs.read_text(sp)? == original
+        }
+    }
+}

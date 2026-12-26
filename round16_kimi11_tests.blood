@@ -1,0 +1,133 @@
+/// Regression tests for Kimi 3.1-Pro Round 11 review finding.
+namespace login
+
+test "Authorized redacts bearer and provider secrets from ClientError on 401 refresh failure and transport errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+
+        // 1. Secret-bearing request URL returning 401 followed by refresh failure must redact raw bearer from ClientError.
+        with_scripted_server([
+            .Response { status: 401u16, headers: [], body: "" },
+        ]) { api_srv =>
+            with_scripted_server([
+                json_reply(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"dead\"}"),
+            ]) { tok_srv =>
+                let prov = Provider { token_url: tok_srv.url("/token"), client_id: "c1" }
+                let allowed = Origin.parse(api_srv.url(""))?
+                provide { MemoryStore() } {
+                    Store.save("a", Token { access: Secret.new("s3cr3t-tok-99"), refresh: .Some(Secret.new("rt-99")), expires: .Some(future) })?
+                    let res = provide {
+                        Authorized(AuthorizedConfig { provider: prov, account: "a", origins: [allowed] }),
+                    } {
+                        try http.Client.get(api_srv.url("/next?echo=s3cr3t-tok-99"))
+                    }
+                    assert res is .Err(ce)
+                        && !std.text.show(ce).contains("s3cr3t-tok-99")
+                        && std.text.show(ce).contains("<secret>")
+                }
+            }?
+        }?
+
+        // 2. Percent-encoded bearer in request URL returning 401 + refresh failure must also be redacted.
+        with_scripted_server([
+            .Response { status: 401u16, headers: [], body: "" },
+        ]) { api_srv =>
+            with_scripted_server([
+                json_reply(400u16, "{\"error\":\"invalid_grant\"}"),
+            ]) { tok_srv =>
+                let prov = Provider { token_url: tok_srv.url("/token"), client_id: "c1" }
+                let allowed = Origin.parse(api_srv.url(""))?
+                provide { MemoryStore() } {
+                    Store.save("a", Token { access: Secret.new("s3cr3t-tok-99"), refresh: .Some(Secret.new("rt-99")), expires: .Some(future) })?
+                    let res = provide {
+                        Authorized(AuthorizedConfig { provider: prov, account: "a", origins: [allowed] }),
+                    } {
+                        try http.Client.get(api_srv.url("/next?echo=s3cr%33t%2Dtok%2D99"))
+                    }
+                    assert res is .Err(ce)
+                        && !std.text.show(ce).contains("s3cr3t-tok-99")
+                        && !std.text.show(ce).contains("s3cr%33t%2Dtok%2D99")
+                        && std.text.show(ce).contains("<secret>")
+                }
+            }?
+        }?
+
+        // 3. Transport error (dropped connection) on secret-bearing authorized request URL must also redact the URL.
+        with_scripted_server([
+            .Drop,
+        ]) { api_srv =>
+            let prov = Provider { token_url: api_srv.url("/token"), client_id: "c1" }
+            let allowed = Origin.parse(api_srv.url(""))?
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("s3cr3t-drop-88"), refresh: .Some(Secret.new("rt-88")), expires: .Some(future) })?
+                let res = provide {
+                    Authorized(AuthorizedConfig { provider: prov, account: "a", origins: [allowed] }),
+                } {
+                    try http.Client.get(api_srv.url("/drop?echo=s3cr3t-drop-88"))
+                }
+                assert res is .Err(ce)
+                    && !std.text.show(ce).contains("s3cr3t-drop-88")
+                    && std.text.show(ce).contains("<secret>")
+            }
+        }?
+    }
+}
+
+test "Authorized omits URL on proactive token failure and redacts batch errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+
+        // 1. Proactive refresh failure omits req.url so stored tokens or token_params in URL cannot leak.
+        with_scripted_server([
+            json_reply(400u16, "{\"error\":\"invalid_grant\"}"),
+        ]) { tok_srv =>
+            let prov = Provider {
+                token_url: tok_srv.url("/token"),
+                client_id: "c1",
+                secret_token_params: [("client_assertion", Secret.new("tp-pro-77"))],
+            }
+            let allowed = Origin.parse(tok_srv.url(""))?
+            provide { MemoryStore() } {
+                Store.save("a", Token { access: Secret.new("acc-pro-77"), refresh: .Some(Secret.new("rt-pro-77")), expires: .Some(expired) })?
+                let res = provide { Authorized(AuthorizedConfig { provider: prov, account: "a", origins: [allowed] }) } {
+                    try http.Client.get(tok_srv.url("/data?a=acc-pro-77&t=tp-pro-77"))
+                }
+                assert res is .Err(ce)
+                    && !std.text.show(ce).contains("acc-pro-77")
+                    && !std.text.show(ce).contains("tp-pro-77")
+            }
+        }?
+
+        // 2. Batch execute_all redacts wave-1 transport errors and wave-2 refresh-failure errors.
+        with_scripted_server([
+            .Drop,
+            .Response { status: 401u16, headers: [], body: "" },
+        ]) { api_srv =>
+            with_scripted_server([
+                json_reply(400u16, "{\"error\":\"invalid_grant\"}"),
+            ]) { tok_srv =>
+                let prov = Provider { token_url: tok_srv.url("/token"), client_id: "c1" }
+                let allowed = Origin.parse(api_srv.url(""))?
+                provide { MemoryStore() } {
+                    Store.save("a", Token { access: Secret.new("batch-tok-66"), refresh: .Some(Secret.new("rt-66")), expires: .Some(future) })?
+                    let out = provide { Authorized(AuthorizedConfig { provider: prov, account: "a", origins: [allowed] }) } {
+                        let reqs: Vec<http.ClientRequest> = [
+                            http.ClientRequest.get(api_srv.url("/b1?echo=batch-tok-66")),
+                            http.ClientRequest.get(api_srv.url("/b2?echo=batch%2Dtok%2D66")),
+                        ]
+                        http.Client.execute_all(reqs.view_of(), 1u64)
+                    }
+                    assert out.len() == 2u64
+                    assert out[0] is .Err(e0)
+                        && !std.text.show(e0).contains("batch-tok-66")
+                        && std.text.show(e0).contains("<secret>")
+                    assert out[1] is .Err(e1)
+                        && !std.text.show(e1).contains("batch-tok-66")
+                        && !std.text.show(e1).contains("batch%2Dtok%2D66")
+                        && std.text.show(e1).contains("<secret>")
+                }
+            }?
+        }?
+    }
+}

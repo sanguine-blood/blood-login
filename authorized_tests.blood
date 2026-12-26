@@ -1,0 +1,246 @@
+/// Stage 3 tests for the Authorized http.Client middleware layer (criteria 13, 16).
+namespace login
+
+test "Authorized attaches token only to named origins and leaves caller Authorization untouched" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-authz1-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store_path = tmp.join("auth.json")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+
+        with_scripted_server([
+            json_reply(200u16, "{\"ok\":1}"),
+            json_reply(200u16, "{\"ok\":2}"),
+        ]) { api_srv =>
+            with_scripted_server([
+                json_reply(200u16, "{\"ok\":3}"),
+            ]) { other_srv =>
+                let prov = Provider { token_url: api_srv.url("/token"), client_id: "c1" }
+                let allowed = Origin.parse(api_srv.url(""))?
+                provide { FileStore(store_path) } {
+                    Store.save("acct", Token { access: Secret.new("tok-secret-origin"), expires: .Some(future) })?
+                    provide { Authorized(AuthorizedConfig { provider: prov, account: "acct", origins: [allowed] }) } {
+                        // 1. Allowed origin gets Bearer token.
+                        let r1 = http.Client.get(api_srv.url("/data"))?
+                        assert r1.status == 200u16
+
+                        // 2. Caller's own Authorization header is left untouched.
+                        let custom = http.ClientRequest.get(api_srv.url("/custom")).with_header("Authorization", "Basic custom-xyz")?
+                        let r2 = http.Client.execute(custom)?
+                        assert r2.status == 200u16
+
+                        // 3. Different origin (different port) gets NO Authorization header.
+                        let r3 = http.Client.get(other_srv.url("/public"))?
+                        assert r3.status == 200u16
+                    }
+                }
+                let api_reqs = api_srv.requests()
+                assert api_reqs.len() == 2u64
+                assert api_reqs[0].headers_all("Authorization") == ["Bearer tok-secret-origin"]
+                assert api_reqs[1].headers_all("Authorization") == ["Basic custom-xyz"]
+                let other_reqs = other_srv.requests()
+                assert other_reqs.len() == 1u64
+                assert other_reqs[0].header("Authorization") is .None
+            }?
+        }?
+    }
+}
+
+test "Authorized never leaks token across redirect to another origin with Redirects on either side" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-redir-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store_path = tmp.join("auth.json")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+        let redir_cfg = http.RedirectConfig {}
+
+        with_scripted_server([
+            json_reply(200u16, "{\"dest\":1}"),
+            json_reply(200u16, "{\"dest\":2}"),
+        ]) { other_srv =>
+            with_scripted_server([
+                redirect_reply(other_srv.url("/landed1")),
+                redirect_reply(other_srv.url("/landed2")),
+            ]) { api_srv =>
+                let prov = Provider { token_url: api_srv.url("/token"), client_id: "c1" }
+                let allowed = Origin.parse(api_srv.url(""))?
+                let auth_cfg = AuthorizedConfig { provider: prov, account: "acct", origins: [allowed] }
+                provide { FileStore(store_path) } {
+                    Store.save("acct", Token { access: Secret.new("tok-no-leak"), expires: .Some(future) })?
+
+                    // Stacking order A: Redirects inner (left), Authorized outer (right).
+                    provide { http.Client.Redirects(redir_cfg), Authorized(auth_cfg.clone()) } {
+                        let r = http.Client.get(api_srv.url("/go1"))?
+                        assert r.status == 200u16
+                    }
+                    // Stacking order B: Authorized inner (left), Redirects outer (right).
+                    provide { Authorized(auth_cfg), http.Client.Redirects(redir_cfg) } {
+                        let r = http.Client.get(api_srv.url("/go2"))?
+                        assert r.status == 200u16
+                    }
+                }
+                let api_reqs = api_srv.requests()
+                assert api_reqs.len() == 2u64
+                assert api_reqs[0].header("Authorization") == .Some("Bearer tok-no-leak")
+                assert api_reqs[1].header("Authorization") == .Some("Bearer tok-no-leak")
+
+                let other_reqs = other_srv.requests()
+                assert other_reqs.len() == 2u64
+                assert other_reqs[0].header("Authorization") is .None
+                assert other_reqs[1].header("Authorization") is .None
+            }?
+        }?
+    }
+}
+
+test "Authorized refreshes once and retries once on 401, and coalesces concurrent and batch 401 refreshes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-401-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store_path = tmp.join("auth.json")?
+        let future = std.time.add(std.sys.Clock.wall(), std.time.seconds(600i64))?
+
+        // 1. Single 401 -> 200 on retry; double 401 -> returns second 401 without looping.
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"tok-v2\",\"refresh_token\":\"rt-2\",\"expires_in\":3600}"),
+            json_reply(200u16, "{\"access_token\":\"tok-v3\",\"refresh_token\":\"rt-3\",\"expires_in\":3600}"),
+        ]) { tok_srv =>
+            with_scripted_server([
+                .Response { status: 401u16, headers: [], body: "expired" },
+                json_reply(200u16, "{\"ok\":true}"),
+                .Response { status: 401u16, headers: [], body: "still-bad-1" },
+                .Response { status: 401u16, headers: [], body: "still-bad-2" },
+            ]) { api_srv =>
+                let prov = Provider { token_url: tok_srv.url("/token"), client_id: "c1" }
+                let allowed = Origin.parse(api_srv.url(""))?
+                provide { FileStore(store_path) } {
+                    Store.save("acct", Token { access: Secret.new("tok-v1"), refresh: .Some(Secret.new("rt-1")), expires: .Some(future) })?
+                    provide { Authorized(AuthorizedConfig { provider: prov, account: "acct", origins: [allowed] }) } {
+                        let r1 = http.Client.get(api_srv.url("/one"))?
+                        assert r1.status == 200u16
+                        let r2 = http.Client.get(api_srv.url("/two"))?
+                        assert r2.status == 401u16
+                        assert r2.text()? == "still-bad-2"
+                    }
+                }
+                assert tok_srv.request_count() == 2u64
+                let reqs = api_srv.requests()
+                assert reqs.len() == 4u64
+                assert reqs[0].header("Authorization") == .Some("Bearer tok-v1")
+                assert reqs[1].header("Authorization") == .Some("Bearer tok-v2")
+                assert reqs[2].header("Authorization") == .Some("Bearer tok-v2")
+                assert reqs[3].header("Authorization") == .Some("Bearer tok-v3")
+            }?
+        }?
+
+        // 2. Batch `execute_all` with multiple 401s + other origin -> 1 refresh total!
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"batch-v2\",\"refresh_token\":\"rt-b2\",\"expires_in\":3600}"),
+        ]) { tok_srv =>
+            with_scripted_server([
+                .Response { status: 401u16, headers: [], body: "e1" },
+                .Response { status: 401u16, headers: [], body: "e2" },
+                json_reply(200u16, "{\"b\":1}"),
+                json_reply(200u16, "{\"b\":2}"),
+            ]) { api_srv =>
+                with_scripted_server([json_reply(200u16, "{\"pub\":1}")]) { other_srv =>
+                    let prov = Provider { token_url: tok_srv.url("/token"), client_id: "c1" }
+                    let allowed = Origin.parse(api_srv.url(""))?
+                    provide { FileStore(store_path) } {
+                        Store.save("batch", Token { access: Secret.new("batch-v1"), refresh: .Some(Secret.new("rt-b1")), expires: .Some(future) })?
+                        provide { Authorized(AuthorizedConfig { provider: prov, account: "batch", origins: [allowed] }) } {
+                            let batch: Vec<http.ClientRequest> = [
+                                http.ClientRequest.get(api_srv.url("/a")),
+                                http.ClientRequest.get(other_srv.url("/pub")),
+                                http.ClientRequest.get(api_srv.url("/b")),
+                            ]
+                            let results = http.Client.execute_all(batch.view_of(), 4u64)
+                            assert results.len() == 3u64
+                            assert results[0] is .Ok(r) && r.status == 200u16
+                            assert results[1] is .Ok(r) && r.status == 200u16
+                            assert results[2] is .Ok(r) && r.status == 200u16
+                        }
+                    }
+                    assert tok_srv.request_count() == 1u64
+                    assert other_srv.requests()[0].header("Authorization") is .None
+                }?
+            }?
+        }?
+
+        // 3. Concurrent forked 401s trigger only ONE refresh.
+        with_scripted_server([
+            .Held { status: 200u16, headers: [("Content-Type", "application/json")], body: "{\"access_token\":\"conc-v2\",\"refresh_token\":\"rt-c2\",\"expires_in\":3600}" },
+        ]) { tok_srv =>
+            with_scripted_server([
+                .Response { status: 401u16, headers: [], body: "e" },
+                .Response { status: 401u16, headers: [], body: "e" },
+                .Response { status: 401u16, headers: [], body: "e" },
+                json_reply(200u16, "{\"ok\":1}"),
+                json_reply(200u16, "{\"ok\":2}"),
+                json_reply(200u16, "{\"ok\":3}"),
+            ]) { api_srv =>
+                let prov = Provider { token_url: tok_srv.url("/token"), client_id: "c1" }
+                let allowed = Origin.parse(api_srv.url(""))?
+                provide { FileStore(store_path) } {
+                    Store.save("conc", Token { access: Secret.new("conc-v1"), refresh: .Some(Secret.new("rt-c1")), expires: .Some(future) })?
+                    let lock_ch = std.sync.Channel.unbounded<()>()
+                    defer std.sync.Channel.release(move lock_ch)
+                    let join_ch = std.sync.Channel.unbounded<()>()
+                    defer std.sync.Channel.release(move join_ch)
+                    provide { SignalLockStore(move lock_ch.sink(), move join_ch.sink()), Authorized(AuthorizedConfig { provider: prov, account: "conc", origins: [allowed] }) } {
+                        scope {
+                            let tasks = Vec.new_linear<std.tasks.Task<Result<http.ClientResponse, http.ClientError>, std.tasks.NoError>>()
+                            for _ in 0u64..3u64 {
+                                tasks.push_linear(fork { try http.Client.get(api_srv.url("/c")) })
+                            }
+                            assert api_srv.wait_requests(3u64)
+                            assert tok_srv.wait_requests(1u64)
+                            for _ in 0u64..2u64 { let _ = try join_ch.recv() }
+                            tok_srv.release()
+                            tasks.drain_with { move t =>
+                                let res = std.tasks.Task.join_ok(move t)
+                                assert res is .Ok(r) && r.status == 200u16
+                            }
+                        }
+                    }
+                }
+                assert tok_srv.request_count() == 1u64
+            }?
+        }?
+    }
+}
+
+priv layer CloseErrorClient(): http.Client needs { http.Client } {
+    fn close_body(move body: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move body)?
+        fail http.ClientError.Request {
+            method: .Get,
+            url: "https://api.example/data?echo=bearer-token-demo",
+            kind: .Transport { detail: "failed closing bearer%2Dtoken-demo" },
+        }
+    }
+    ..
+}
+
+test "Authorized keeps credentials out of streaming read and close errors after logout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), MemoryStore() } {
+        let prov = Provider { token_url: "https://id.example/token", client_id: "cli" }
+        let o = Origin.parse("https://api.example")?
+        http.ClientStubCtrl.set_default_reply(.Some(.BodyErr { kind: .BodyRead { detail: "failed reading bearer-token-demo" } }))
+        Store.save("a", Token { access: Secret.new("bearer-token-demo") })?
+        provide { CloseErrorClient(), Authorized(AuthorizedConfig { provider: prov, account: "a", origins: [o] }) } {
+            let opened = http.Client.open(http.ClientRequest.get("https://api.example/data?echo=bearer-token-demo"))?
+            let (_, _, body) = http.OpenedResponse.into_parts(move opened)
+            let removed = try Store.remove("a")
+            let read = try http.Client.read_body(mut body, 64u64)
+            let closed = try http.Client.close_body(move body)
+            assert removed == .Ok(true)
+            assert read is .Err(.Request { kind: .BodyRead { .. }, .. })
+            assert closed is .Err(.Request { kind: .Transport { .. }, .. })
+            let echoes: Vec<str> = ["bearer-token-demo", "bearer%2Dtoken-demo"]
+            if read is .Err(e) { assert_no_secret(std.text.show(e), echoes.view_of()) }
+            if closed is .Err(e) { assert_no_secret(std.text.show(e), echoes.view_of()) }
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}

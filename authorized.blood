@@ -1,0 +1,569 @@
+/// Origin-scoped `http.Client` middleware layer that attaches and refreshes OAuth tokens.
+namespace login
+
+/// An explicit HTTP origin (`scheme`, `host`, and effective `port`) allowed to receive an account's bearer token.
+@derive(std.Eq)
+pub struct Origin {
+    priv scheme: str
+    priv host: str
+    priv port: u16
+}
+
+/// Returns the normalized scheme (`"https"` or `"http"`) of `o`.
+pub fn Origin.scheme(o: Origin) -> str {
+    o.scheme.clone()
+}
+
+/// Returns the normalized lowercase host of `o` (without brackets around IPv6 addresses).
+pub fn Origin.host(o: Origin) -> str {
+    o.host.clone()
+}
+
+/// Returns the effective TCP port of `o`.
+pub fn Origin.port(o: Origin) -> u16 {
+    o.port
+}
+
+impl std.Show for Origin {
+    fn show(o: Origin, mut s: str) {
+        s.push("Origin { scheme: ")
+        s.push(sanitize_text(o.scheme))
+        s.push(", host: ")
+        s.push(sanitize_text(o.host))
+        s.push(", port: ")
+        s.push(std.text.show(o.port))
+        s.push(" }")
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn normalize_origin_host(host: str) -> str {
+    let inner = if host.starts_with("[") && host.ends_with("]") && host.len() >= 2u64 {
+        host[1u64..host.len() - 1u64].clone()
+    } else {
+        host.clone()
+    }
+    ascii_lower(inner)
+}
+
+/// Parses `url` into its normalized `(scheme, host, port)` origin, requiring `https` (or `http` strictly on loopback hosts).
+pub fn Origin.parse(url: str) -> Origin fails { Error } {
+    if url.is_empty() || url.contains("#") || has_unsafe_url_chars(url) {
+        fail Error.InvalidConfig { detail: "invalid origin URL" }
+    }
+    let parsed = match try http.parse_url(url) {
+        .Ok(u) => move u
+        .Err(_) => fail Error.InvalidConfig { detail: "invalid origin URL" }
+    }
+    if parsed.host.is_empty() {
+        fail Error.InvalidConfig { detail: "origin URL has an empty host" }
+    }
+    let scheme = match parsed.scheme {
+        .Https => "https"
+        .Http => {
+            if is_loopback_host(parsed.host) {
+                "http"
+            } else {
+                fail Error.InvalidConfig { detail: "origin URL must use https (http is allowed only for loopback addresses)" }
+            }
+        }
+    }
+    Origin {
+        scheme,
+        host: normalize_origin_host(parsed.host),
+        port: parsed.port,
+    }
+}
+
+priv fn origin_matches_url(origins: [Origin], url: str) -> bool {
+    let .Ok(parsed) = (try http.parse_url(url)) else { return false }
+    let scheme = match parsed.scheme {
+        .Https => "https"
+        .Http => "http"
+    }
+    let norm_host = normalize_origin_host(parsed.host)
+    for o in origins {
+        if std.text.eq_ignore_ascii_case(o.scheme, scheme)
+            && normalize_origin_host(o.host) == norm_host
+            && o.port == parsed.port
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn url_path_only(target: str) -> str {
+    match try target.split_once("?") {
+        .Ok(p) => p.before.clone()
+        .Err(_) => target.clone()
+    }
+}
+
+priv fn same_endpoint_url(req_url: str, endpoint_url: str) -> bool {
+    if endpoint_url.is_empty() { return false }
+    let .Ok(r) = (try http.parse_url(req_url)) else { return false }
+    let .Ok(e) = (try http.parse_url(endpoint_url)) else { return false }
+    r.scheme == e.scheme
+        && r.port == e.port
+        && normalize_origin_host(r.host) == normalize_origin_host(e.host)
+        && url_path_only(r.target) == url_path_only(e.target)
+}
+
+/// Configuration for the `Authorized` `http.Client` layer. `origins` has no default and must name every origin permitted to receive the token.
+@derive(std.Eq)
+pub struct AuthorizedConfig {
+    pub provider: Provider
+    pub account: str
+    pub origins: Vec<Origin>
+    pub token_timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS
+}
+
+priv fn show_authorized_config_redacted(c: AuthorizedConfig) -> str from {} {
+    let raw = ""
+    defer std.text.zeroize(mut raw)
+    raw.push("AuthorizedConfig { provider: ")
+    raw.push(std.text.show(c.provider))
+    raw.push(", account: ")
+    raw.push(c.account)
+    raw.push(", origins: ")
+    raw.push(std.text.show(c.origins))
+    raw.push(", token_timeout_ms: ")
+    raw.push(std.text.show(c.token_timeout_ms))
+    raw.push(" }")
+    let secrets = collect_provider_secrets(c.provider, [])
+    defer wipe_str_vec(mut secrets)
+    redact_text(raw, secrets.view_of())
+}
+
+impl std.Show for AuthorizedConfig {
+    fn show(c: AuthorizedConfig, mut s: str) {
+        s.push(show_authorized_config_redacted(c))
+    }
+}
+
+priv fn collect_authz_secrets(provider: Provider, tokens: [Token]) -> Vec<str> {
+    let out = collect_provider_secrets(provider, [])
+    for tok in tokens {
+        let acc = tok.access.reveal()
+        defer std.text.zeroize(mut acc)
+        if !acc.is_empty() { out.push(acc.clone()) }
+        if tok.refresh is .Some(rt) && !rt.is_empty() {
+            let rs = rt.reveal()
+            defer std.text.zeroize(mut rs)
+            out.push(rs.clone())
+        }
+        if tok.id is .Some(id) && !id.is_empty() {
+            let ids = id.reveal()
+            defer std.text.zeroize(mut ids)
+            out.push(ids.clone())
+        }
+    }
+    out
+}
+
+// A BodyHandle is opaque and the token may have rotated or been removed. Hide arbitrary stream error text without retaining credentials.
+priv fn client_error_text(value: str, secrets: [str], streaming: bool) -> str {
+    if streaming { "<redacted>" } else { redact_text(value, secrets) }
+}
+
+priv fn redact_request_error(move kind: http.RequestError, secrets: [str], streaming: bool) -> http.RequestError {
+    match move kind {
+        .InvalidUrl { detail } => .InvalidUrl { detail: client_error_text(detail, secrets, streaming) }
+        .InvalidHeader { err } => .InvalidHeader { err: match move err {
+            .BadNameByte { name, at, byte } => .BadNameByte { name: client_error_text(name, secrets, streaming), at, byte }
+            .BadValueByte { name, at, byte } => .BadValueByte { name: client_error_text(name, secrets, streaming), at, byte }
+            other => other
+        } }
+        .Insecure => .Insecure
+        .Downgrade { target } => .Downgrade { target: client_error_text(target, secrets, streaming) }
+        .BadRedirect { detail } => .BadRedirect { detail: client_error_text(detail, secrets, streaming) }
+        .TooManyRedirects { max } => .TooManyRedirects { max }
+        .Connect { detail } => .Connect { detail: client_error_text(detail, secrets, streaming) }
+        .Dns { host, detail } => .Dns { host: client_error_text(host, secrets, streaming), detail: client_error_text(detail, secrets, streaming) }
+        .Tls { kind: tk, detail } => .Tls { kind: tk, detail: client_error_text(detail, secrets, streaming) }
+        .Timeout { phase } => .Timeout { phase }
+        .Cancelled => .Cancelled
+        .Transport { detail } => .Transport { detail: client_error_text(detail, secrets, streaming) }
+        .BodyRead { detail } => .BodyRead { detail: client_error_text(detail, secrets, streaming) }
+    }
+}
+
+priv fn redact_response_error(kind: http.ResponseError, secrets: [str], streaming: bool) -> http.ResponseError {
+    match kind {
+        .Status => .Status
+        .BodyTooLarge { seen, max } => .BodyTooLarge { seen, max }
+        .Decode { detail } => .Decode { detail: client_error_text(detail, secrets, streaming) }
+        .Malformed { detail } => .Malformed { detail: client_error_text(detail, secrets, streaming) }
+    }
+}
+
+priv fn redact_client_error(move err: http.ClientError, secrets: [str], streaming: bool = false) -> http.ClientError {
+    match move err {
+        .Request { method, url, kind } => .Request {
+            method,
+            url: if streaming { "" } else { redact_text(url, secrets) },
+            kind: redact_request_error(move kind, secrets, streaming),
+        }
+        .Response { method, url, status, headers, body, kind } => .Response {
+            method,
+            url: if streaming { "" } else { redact_text(url, secrets) },
+            status,
+            headers: if streaming { http.ClientHeaders.new() } else { headers },
+            body: if streaming { [] } else { body },
+            kind: redact_response_error(kind, secrets, streaming),
+        }
+    }
+}
+
+priv fn authz_error_to_client(
+    req: http.ClientRequest,
+    err: Error,
+    secrets: [str],
+    omit_url: bool,
+) -> http.ClientError {
+    let kind = match err {
+        .Cancelled => http.RequestError.Cancelled
+        .TimedOut { .. } => http.RequestError.Timeout { phase: .Total }
+        other => http.RequestError.Transport { detail: redact_text(std.text.show(other), secrets) }
+    }
+    http.ClientError.Request {
+        method: req.method,
+        url: if omit_url { "" } else { redact_text(req.url, secrets) },
+        kind,
+    }
+}
+
+priv fn is_well_known_discovery_url(req_url: str, provider: Provider) -> bool {
+    let .Ok(r) = (try http.parse_url(req_url)) else { return false }
+    let path = url_path_only(r.target)
+    if !path.starts_with("/.well-known/oauth-authorization-server")
+        && !path.ends_with("/.well-known/openid-configuration")
+    {
+        return false
+    }
+    let ref_url = if !provider.issuer.is_empty() { provider.issuer } else { provider.token_url }
+    if ref_url.is_empty() { return false }
+    let .Ok(ref_parsed) = (try http.parse_url(ref_url)) else { return false }
+    r.scheme == ref_parsed.scheme
+        && r.port == ref_parsed.port
+        && normalize_origin_host(r.host) == normalize_origin_host(ref_parsed.host)
+}
+
+/// Skips the provider's own OAuth/discovery endpoints even when they share an origin in `config.origins`, preventing bearer attachment to OAuth endpoints and recursive `token_with` calls.
+priv fn is_provider_oauth_endpoint(url: str, provider: Provider) -> bool {
+    same_endpoint_url(url, provider.authorize_url)
+        || same_endpoint_url(url, provider.token_url)
+        || same_endpoint_url(url, provider.device_url)
+        || same_endpoint_url(url, provider.revoke_url)
+        || is_well_known_discovery_url(url, provider)
+}
+
+priv fn should_authorize(req: http.ClientRequest, origins: [Origin], provider: Provider = Provider { token_url: "", client_id: "" }) -> bool {
+    if req.headers.contains("Authorization") {
+        return false
+    }
+    if is_provider_oauth_endpoint(req.url, provider) {
+        return false
+    }
+    origin_matches_url(origins, req.url)
+}
+
+priv fn clone_request_with_bearer(
+    req: http.ClientRequest,
+    tok: Token,
+    secrets: [str],
+) -> http.ClientRequest fails { http.ClientError } {
+    if !std.text.eq_ignore_ascii_case(tok.kind, "bearer") {
+        fail authz_error_to_client(req, Error.Protocol { detail: "unsupported token_type for Bearer authorization" }, secrets, false)
+    }
+    let tok_str = tok.access.reveal()
+    defer std.text.zeroize(mut tok_str)
+    let cloned = req.clone()
+    match try cloned.with_bearer(tok_str) {
+        .Ok(r) => move r
+        .Err(err) => fail http.ClientError.Request {
+            method: req.method,
+            url: redact_text(req.url, secrets),
+            kind: .InvalidHeader { err },
+        }
+    }
+}
+
+priv fn redirect_location_has_secret(status: u16, headers: http.ClientHeaders, secrets: [str]) -> bool {
+    if status < 300u16 || status >= 400u16 {
+        return false
+    }
+    for e in headers.entries() {
+        if std.text.eq_ignore_ascii_case(e.name, "Location") {
+            let loc = std.text.from_utf8_lossy(e.value.view_of())
+            if text_contains_secret(loc, secrets) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn check_opened_redirect(
+    req: http.ClientRequest,
+    move opened: http.OpenedResponse,
+    secrets: [str],
+) -> http.OpenedResponse needs { http.Client } fails { http.ClientError } {
+    if redirect_location_has_secret(opened.status, opened.headers, secrets) {
+        let (_, _, body) = http.OpenedResponse.into_parts(move opened)
+        http.Client.close_body(move body) ?? ()
+        fail http.ClientError.Request {
+            method: req.method,
+            url: redact_text(req.url, secrets),
+            kind: .BadRedirect { detail: "redirect Location contains secret" },
+        }
+    }
+    move opened
+}
+
+priv fn check_batch_response_redirect(
+    req: http.ClientRequest,
+    move resp: http.ClientResponse,
+    secrets: [str],
+) -> Result<http.ClientResponse, http.ClientError> {
+    if redirect_location_has_secret(resp.status, resp.headers, secrets) {
+        return .Err(http.ClientError.Request {
+            method: req.method,
+            url: redact_text(req.url, secrets),
+            kind: .BadRedirect { detail: "redirect Location contains secret" },
+        })
+    }
+    .Ok(move resp)
+}
+
+priv fn authz_open(
+    config: AuthorizedConfig,
+    req: http.ClientRequest,
+) -> http.OpenedResponse needs { http.Client, Store, std.sys.Clock, std.tasks.Tasks } fails { http.ClientError } {
+    if !should_authorize(req, config.origins.view_of(), config.provider) {
+        return http.Client.open(req)?
+    }
+    let tok = match try token_with(config.provider, config.account, config.token_timeout_ms) {
+        .Ok(t) => move t
+        .Err(e) => {
+            let prov_secrets = collect_provider_secrets(config.provider, [])
+            defer wipe_str_vec(mut prov_secrets)
+            fail authz_error_to_client(req, e, prov_secrets.view_of(), true)
+        }
+    }
+    let secrets1 = collect_authz_secrets(config.provider, [tok.clone()])
+    defer wipe_str_vec(mut secrets1)
+    let req1 = clone_request_with_bearer(req, tok, secrets1.view_of())?
+    defer zeroize_http_request(mut req1)
+    let opened1 = match try http.Client.open(req1) {
+        .Ok(o) => move o
+        .Err(ce) => fail redact_client_error(move ce, secrets1.view_of())
+    }
+    if opened1.status != 401u16 {
+        return check_opened_redirect(req, move opened1, secrets1.view_of())?
+    }
+    // Close the first 401 body before refreshing once and repeating once.
+    let (_, _, body1) = http.OpenedResponse.into_parts(move opened1)
+    http.Client.close_body(move body1) ?? ()
+    let fresh = match try renew_with(config.provider, config.account, tok.access, config.token_timeout_ms) {
+        .Ok(t) => move t
+        .Err(e) => fail authz_error_to_client(req, e, secrets1.view_of(), false)
+    }
+    let secrets2 = collect_authz_secrets(config.provider, [tok, fresh.clone()])
+    defer wipe_str_vec(mut secrets2)
+    let req2 = clone_request_with_bearer(req, fresh, secrets2.view_of())?
+    defer zeroize_http_request(mut req2)
+    let opened2 = match try http.Client.open(req2) {
+        .Ok(o) => move o
+        .Err(ce) => fail redact_client_error(move ce, secrets2.view_of())
+    }
+    check_opened_redirect(req, move opened2, secrets2.view_of())?
+}
+
+priv fn wipe_client_requests(mut reqs: Vec<http.ClientRequest>) {
+    for r in mut reqs {
+        zeroize_http_request(mut r)
+    }
+    reqs.clear()
+}
+
+priv fn unanswered_err(
+    req: http.ClientRequest,
+    wants_auth: bool,
+    secrets: [str],
+) -> Result<http.ClientResponse, http.ClientError> {
+    .Err(http.ClientError.Request {
+        method: req.method,
+        url: if wants_auth { redact_text(req.url, secrets) } else { req.url.clone() },
+        kind: .Transport { detail: "unanswered" },
+    })
+}
+
+priv fn result_is_401(res: Result<http.ClientResponse, http.ClientError>) -> bool {
+    match res {
+        .Ok(resp) => resp.status == 401u16
+        .Err(.Response { status, .. }) => status == 401u16
+        .Err(_) => false
+    }
+}
+
+priv fn prepare_batch_request(
+    req: http.ClientRequest,
+    wants_auth: bool,
+    tok_res: Result<Token, Error>,
+    err_secrets: [str],
+    omit_url_on_err: bool,
+    tok_secrets: [str],
+) -> Result<http.ClientRequest, http.ClientError> {
+    if !wants_auth {
+        return .Ok(req.clone())
+    }
+    match tok_res {
+        .Ok(tok) => try clone_request_with_bearer(req, tok, tok_secrets)
+        .Err(e) => .Err(authz_error_to_client(req, e, err_secrets, omit_url_on_err))
+    }
+}
+
+priv fn merge_wave1_results(
+    reqs: [http.ClientRequest],
+    wave1_out: [Result<http.ClientResponse, http.ClientError>],
+    wave1_slots: [u64],
+    wants_auth: [bool],
+    tok_secrets: [str],
+    mut results: Vec<Result<http.ClientResponse, http.ClientError>>,
+) -> Vec<u64> {
+    let retry_slots: Vec<u64> = []
+    for j in 0u64..wave1_slots.len() {
+        let slot = wave1_slots[j]
+        if j >= wave1_out.len() { continue }
+        let res: Result<http.ClientResponse, http.ClientError> = match wave1_out[j].clone() {
+            .Ok(resp) => if wants_auth[slot] { check_batch_response_redirect(reqs[slot], move resp, tok_secrets) } else { .Ok(move resp) }
+            .Err(ce) => .Err(if wants_auth[slot] { redact_client_error(move ce, tok_secrets) } else { move ce })
+        }
+        if wants_auth[slot] && result_is_401(res) {
+            retry_slots.push(slot)
+        }
+        results[slot] = res
+    }
+    retry_slots
+}
+
+priv fn run_authz_retry_wave(
+    config: AuthorizedConfig,
+    reqs: [http.ClientRequest],
+    retry_slots: [u64],
+    used_tok: Token,
+    max_in_flight: u64,
+    mut results: Vec<Result<http.ClientResponse, http.ClientError>>,
+) needs { http.Client, Store, std.sys.Clock, std.tasks.Tasks } {
+    let secrets1 = collect_authz_secrets(config.provider, [used_tok.clone()])
+    defer wipe_str_vec(mut secrets1)
+    let renew_res = try renew_with(config.provider, config.account, used_tok.access, config.token_timeout_ms)
+    let secrets2: Vec<str> = match renew_res {
+        .Ok(fresh) => collect_authz_secrets(config.provider, [used_tok.clone(), fresh.clone()])
+        .Err(_) => []
+    }
+    defer wipe_str_vec(mut secrets2)
+    let wave2: Vec<http.ClientRequest> = []
+    defer wipe_client_requests(mut wave2)
+    let wave2_slots: Vec<u64> = []
+    for slot in retry_slots {
+        match prepare_batch_request(reqs[slot], true, renew_res, secrets1.view_of(), false, secrets2.view_of()) {
+            .Ok(r) => { wave2.push(move r); wave2_slots.push(slot) }
+            .Err(e) => results[slot] = .Err(e)
+        }
+    }
+    if wave2.is_empty() { return }
+    let wave2_out = http.Client.execute_all(wave2.view_of(), max_in_flight)
+    for j in 0u64..wave2_slots.len() {
+        if j < wave2_out.len() {
+            let slot = wave2_slots[j]
+            results[slot] = match wave2_out[j].clone() {
+                .Ok(resp) => check_batch_response_redirect(reqs[slot], move resp, secrets2.view_of())
+                .Err(ce) => .Err(redact_client_error(move ce, secrets2.view_of()))
+            }
+        }
+    }
+}
+
+priv fn authz_execute_all(
+    config: AuthorizedConfig,
+    reqs: [http.ClientRequest],
+    max_in_flight: u64,
+) -> Vec<Result<http.ClientResponse, http.ClientError>> needs { http.Client, Store, std.sys.Clock, std.tasks.Tasks } {
+    let wants_auth: Vec<bool> = []
+    let any_auth = false
+    for r in reqs {
+        let w = should_authorize(r, config.origins.view_of(), config.provider)
+        if w { any_auth = true }
+        wants_auth.push(w)
+    }
+    if !any_auth {
+        return http.Client.execute_all(reqs, max_in_flight)
+    }
+    let prov_secrets = collect_provider_secrets(config.provider, [])
+    defer wipe_str_vec(mut prov_secrets)
+    let tok_res = try token_with(config.provider, config.account, config.token_timeout_ms)
+    let tok_secrets: Vec<str> = match tok_res {
+        .Ok(tok) => collect_authz_secrets(config.provider, [tok.clone()])
+        .Err(_) => []
+    }
+    defer wipe_str_vec(mut tok_secrets)
+    let results: Vec<Result<http.ClientResponse, http.ClientError>> = []
+    let wave1: Vec<http.ClientRequest> = []
+    defer wipe_client_requests(mut wave1)
+    let wave1_slots: Vec<u64> = []
+    for i in 0u64..reqs.len() {
+        match prepare_batch_request(reqs[i], wants_auth[i], tok_res, prov_secrets.view_of(), true, tok_secrets.view_of()) {
+            .Ok(r) => { results.push(unanswered_err(reqs[i], wants_auth[i], tok_secrets.view_of())); wave1.push(move r); wave1_slots.push(i) }
+            .Err(e) => results.push(.Err(e))
+        }
+    }
+    let retry_slots: Vec<u64> = if !wave1.is_empty() {
+        let wave1_out = http.Client.execute_all(wave1.view_of(), max_in_flight)
+        merge_wave1_results(reqs, wave1_out.view_of(), wave1_slots.view_of(), wants_auth.view_of(), tok_secrets.view_of(), mut results)
+    } else {
+        []
+    }
+    if !retry_slots.is_empty() && tok_res is .Ok(tok) {
+        run_authz_retry_wave(config, reqs, retry_slots.view_of(), tok, max_in_flight, mut results)
+    }
+    results
+}
+
+/// Wrapping `http.Client` layer that attaches the account's bearer token to requests for `config.origins`, leaving other origins, the provider's own OAuth/discovery endpoints, and requests with their own `Authorization` header untouched, and refreshing once on HTTP 401.
+pub layer Authorized(config: AuthorizedConfig): http.Client needs { http.Client, Store, std.sys.Clock, std.tasks.Tasks } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        authz_open(config, req)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        authz_execute_all(config, reqs, max_in_flight)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        match try http.Client.read_body(mut handle, max_bytes) {
+            .Ok(chunk) => move chunk
+            .Err(e) => fail redact_client_error(move e, [], true)
+        }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        if (try http.Client.close_body(move handle)) is .Err(e) {
+            fail redact_client_error(move e, [], true)
+        }
+    }
+}

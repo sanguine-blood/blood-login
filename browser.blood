@@ -1,0 +1,510 @@
+/// Browser authorization code flow, Prompt and Browser services, and step-by-step Attempt.
+namespace login
+
+/// Options for the browser authorization code flow (`browser` and `Attempt.start`).
+@derive(std.Eq)
+pub struct BrowserOptions {
+    /// Maximum time to wait for the browser callback (default: 5 minutes).
+    pub timeout_ms: u64 = 300_000u64
+    /// Maximum time for the token exchange request (default: 20 seconds).
+    pub token_timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS
+    /// Application name shown on the loopback listener's HTML pages.
+    pub app_name: str = ""
+}
+
+impl std.Show for BrowserOptions {
+    fn show(o: BrowserOptions, mut s: str) {
+        s.push("BrowserOptions { timeout_ms: ")
+        s.push(std.text.show(o.timeout_ms))
+        s.push(", token_timeout_ms: ")
+        s.push(std.text.show(o.token_timeout_ms))
+        s.push(", app_name: ")
+        s.push(sanitize_text(o.app_name))
+        s.push(" }")
+    }
+}
+
+/// User-facing instruction emitted through `Prompt.show`. Contains no secrets.
+@derive(std.Eq)
+pub enum Step {
+    /// Open `url` in a browser to complete sign-in (`opened` says whether `Browser.open` succeeded).
+    OpenUrl { url: str, opened: bool },
+    /// Visit `verification_uri` and enter `user_code` to authorize this device.
+    DeviceCode {
+        verification_uri: str,
+        verification_uri_complete: Option<str> = .None,
+        user_code: str,
+        expires_in_secs: u64,
+    },
+}
+
+impl std.Show for Step {
+    fn show(step: Step, mut s: str) {
+        match step {
+            .OpenUrl { url, opened } => {
+                if opened {
+                    s.push("Opened browser for sign-in. If it did not open, visit:\n")
+                } else {
+                    s.push("Open this URL in your browser to sign in:\n")
+                }
+                s.push(sanitize_text(url))
+            }
+            .DeviceCode { verification_uri, verification_uri_complete, user_code, .. } => {
+                s.push("Open ")
+                s.push(sanitize_text(verification_uri))
+                s.push(" and enter code: ")
+                s.push(sanitize_text(user_code))
+                if verification_uri_complete is .Some(full) && !full.is_empty() {
+                    s.push("\nOr open: ")
+                    s.push(sanitize_text(full))
+                }
+            }
+        }
+    }
+}
+
+/// Service through which login flows tell the user what to do next.
+pub service Prompt {
+    fn show(step: Step);
+}
+
+/// Service that tries to open a URL in the user's browser, returning `true` if launched.
+pub service Browser {
+    fn open(url: str) -> bool;
+}
+
+/// A `Browser` layer that never opens a browser.
+pub layer Browser.Never: Browser {
+    fn open(_url: str) -> bool {
+        false
+    }
+}
+
+priv fn browser_command_for(os: std.os.Os, url: str) -> Option<std.sys.Command> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return .None
+    }
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return .None
+        }
+    }
+    let prog = match os {
+        .MacOs => "open"
+        .Linux => "xdg-open"
+        _ => return .None
+    }
+    let cmd = std.sys.command(prog)
+    cmd.args = [url.clone()]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = 10_000_000_000u64
+    .Some(cmd)
+}
+
+priv fn env_non_empty(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => !v.is_empty()
+        .None => false
+    }
+}
+
+priv fn is_headless_session_for(os: std.os.Os) -> bool needs { std.sys.Env } {
+    if env_non_empty("SSH_CONNECTION") || env_non_empty("SSH_CLIENT") || env_non_empty("SSH_TTY") {
+        return true
+    }
+    if os == .Linux {
+        if !env_non_empty("DISPLAY") && !env_non_empty("WAYLAND_DISPLAY") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_headless_session() -> bool needs { std.sys.Env } {
+    is_headless_session_for(std.os.target())
+}
+
+/// A `Browser` layer that launches the system browser (`open` on macOS, `xdg-open` on Linux), returning `false` over SSH or on Linux without a display.
+pub layer Browser.System: Browser needs { std.sys.Env, std.sys.Process } {
+    fn open(url: str) -> bool {
+        if is_headless_session() {
+            return false
+        }
+        let .Some(cmd) = browser_command_for(std.os.target(), url) else {
+            return false
+        }
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(out) => out.status == .Code { code: 0 }
+            .Err(_) => false
+        }
+    }
+}
+
+priv struct AttemptShared {
+    priv exchanging: bool = false
+    priv listening: bool = false
+    priv outcome: Option<Result<Token, Error>> = .None
+    priv wait_queue: Vec<std.sync.Sink<()>> = []
+}
+
+priv enum AttemptWaitMode {
+    Done { result: Result<Token, Error> },
+    Exchanging,
+    Queued,
+    Listen,
+}
+
+priv fn drain_wait_sinks(move wakes: Vec<std.sync.Sink<()>>, notify: bool) {
+    wakes.drain_with { move s =>
+        if notify { let _ = s.try_send(()) }
+        std.sync.Sink.release(move s)
+    }
+}
+
+priv fn attempt_wake_queued(a: Attempt, release_listener: bool) {
+    let wakes = Vec.new_linear<std.sync.Sink<()>>()
+    a.shared.with { mut st =>
+        if release_listener { st.listening = false }
+        let old = std.mem.replace(mut st.wait_queue, Vec.new_linear<std.sync.Sink<()>>())
+        old.drain_with { move s => wakes.push_linear(move s) }
+    }
+    drain_wait_sinks(move wakes, true)
+}
+
+/// Step-by-step browser login flow for programs with their own interface.
+/// Does not open a browser or show a prompt, so it needs neither `Browser` nor `Prompt`.
+/// Linear via its owned sync handles (must be closed with `Attempt.close(move attempt)`) while remaining `Shareable` so one task can `wait` while another calls `redeem`.
+pub struct Attempt {
+    priv listener: CallbackListener
+    priv provider: Provider
+    priv options: BrowserOptions
+    priv pkce: Pkce
+    priv state: str
+    priv auth_url: str
+    priv wake: std.sync.Channel<Result<Secret, Error>>
+    // Releasing the last receiver closes a Blood channel. Keep one for the lifetime of the attempt.
+    priv wake_receiver: std.sync.Receiver<Result<Secret, Error>>
+    priv shared: std.sync.Mutex<AttemptShared>
+    priv finished: std.sync.WaitFlag
+}
+
+priv fn authorize_inputs_contain_secret(provider: Provider, secrets: [str]) -> bool {
+    // Only secrets containing `%` can legitimately match newly introduced `%HH` escapes from `percent_component` (avoiding false positives like `"2"` matching `%2F` for `"/"`).
+    let pct_secrets: Vec<str> = []
+    defer wipe_str_vec(mut pct_secrets)
+    for s in secrets {
+        if s.contains("%") { pct_secrets.push(s.clone()) }
+    }
+    let has_pct = !pct_secrets.is_empty()
+    if text_contains_secret(provider.authorize_url, secrets)
+        || text_contains_secret(provider.client_id, secrets)
+        || text_contains_secret(provider.redirect.path, secrets)
+    {
+        return true
+    }
+    if has_pct {
+        let enc_client_id = percent_component(provider.client_id)
+        let enc_path = percent_component(provider.redirect.path)
+        defer std.text.zeroize(mut enc_client_id)
+        defer std.text.zeroize(mut enc_path)
+        if text_contains_secret(enc_client_id, pct_secrets.view_of())
+            || text_contains_secret(enc_path, pct_secrets.view_of())
+        {
+            return true
+        }
+    }
+    for port in provider.redirect.ports {
+        if text_contains_secret(std.text.show(port.to_u64()), secrets) {
+            return true
+        }
+    }
+    if !provider.scopes.is_empty() {
+        let joined_scopes = std.text.join(provider.scopes, " ")
+        defer std.text.zeroize(mut joined_scopes)
+        if text_contains_secret(joined_scopes, secrets) {
+            return true
+        }
+        if has_pct {
+            let enc_scopes = percent_component(joined_scopes)
+            defer std.text.zeroize(mut enc_scopes)
+            if text_contains_secret(enc_scopes, pct_secrets.view_of()) {
+                return true
+            }
+        }
+    }
+    authorize_params_contain_secret(provider.authorize_params.view_of(), secrets, pct_secrets.view_of())
+}
+
+priv fn authorize_params_contain_secret(params: [(str, str)], secrets: [str], pct_secrets: [str]) -> bool {
+    if params.is_empty() { return false }
+    let has_pct = !pct_secrets.is_empty()
+    let raw_params = ""
+    let enc_params = ""
+    defer std.text.zeroize(mut raw_params)
+    defer std.text.zeroize(mut enc_params)
+    for i in 0u64..params.len() {
+        let p = params[i]
+        if text_contains_secret(p.0, secrets) || text_contains_secret(p.1, secrets) {
+            return true
+        }
+        if i > 0u64 {
+            raw_params.push("&")
+            if has_pct { enc_params.push("&") }
+        }
+        raw_params.push(p.0)
+        raw_params.push("=")
+        raw_params.push(p.1)
+        if has_pct {
+            enc_params.push(percent_component(p.0))
+            enc_params.push("=")
+            enc_params.push(percent_component(p.1))
+        }
+    }
+    text_contains_secret(raw_params, secrets)
+        || (has_pct && text_contains_secret(enc_params, pct_secrets))
+}
+
+/// Binds the loopback callback listener and prepares the authorization URL.
+pub fn Attempt.start(provider: Provider, options: BrowserOptions = BrowserOptions {}) -> Attempt needs { std.sys.Net, std.sys.Random } fails { Error } {
+    validate_provider_urls(provider)?
+    if provider.authorize_url.is_empty() {
+        fail Error.InvalidConfig { detail: "authorize_url must not be empty" }
+    }
+    let pkce = generate_pkce()?
+    let ver_str = pkce.verifier.reveal()
+    defer std.text.zeroize(mut ver_str)
+    let auth_secrets = collect_provider_secrets(provider, [ver_str.clone()])
+    defer wipe_str_vec(mut auth_secrets)
+    if authorize_inputs_contain_secret(provider, auth_secrets.view_of()) {
+        fail Error.InvalidConfig { detail: "authorization URL contains provider secret" }
+    }
+    let state = generate_state()?
+    let listener = callback_bind(provider.redirect)?
+    let auth_url = match try authorize_url(provider, listener.redirect_uri, pkce, state) {
+        .Ok(u) => move u
+        .Err(e) => {
+            callback_close(move listener)
+            fail e
+        }
+    }
+    let wake = std.sync.Channel.unbounded<Result<Secret, Error>>()
+    let wake_receiver = wake.with_receiver { rx => rx.share() }
+    Attempt {
+        listener,
+        provider: provider.clone(),
+        options: options.clone(),
+        pkce,
+        state,
+        auth_url,
+        wake,
+        wake_receiver,
+        shared: std.sync.Mutex.new(AttemptShared {}),
+        finished: std.sync.WaitFlag.new(),
+    }
+}
+
+/// Returns the authorization URL to open in a browser.
+pub fn Attempt.url(a: Attempt) -> str {
+    a.auth_url.clone()
+}
+
+/// Returns the bound loopback redirect URI for this login attempt.
+pub fn Attempt.redirect_uri(a: Attempt) -> str {
+    a.listener.redirect_uri.clone()
+}
+
+/// Returns the bound loopback port for this login attempt.
+pub fn Attempt.port(a: Attempt) -> u16 {
+    a.listener.port
+}
+
+priv fn attempt_wait_finished(a: Attempt) -> Token fails { Error } {
+    let _ = a.finished.wait_cancel(.None)
+    if std.tasks.scope_cancelled() {
+        fail Error.Cancelled
+    }
+    let saved = a.shared.with { mut st => st.outcome.clone() }
+    match saved {
+        .Some(res) => res?
+        .None => fail Error.Cancelled
+    }
+}
+
+/// Runs the single token exchange for `a` so concurrent `wait` and `redeem` share one exchange and one result.
+priv fn attempt_finish(
+    a: Attempt,
+    move code_res: Result<Secret, Error>,
+) -> Token needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    if std.tasks.scope_cancelled() {
+        fail Error.Cancelled
+    }
+    let should_run = a.shared.with { mut st =>
+        if st.outcome is .Some(_) || st.exchanging {
+            false
+        } else {
+            st.exchanging = true
+            true
+        }
+    }
+    if should_run {
+        // Close `a.wake` and wake any queued `wait()` callers AFTER claiming exchange ownership so all concurrent `wait()` tasks move to `attempt_wait_finished` without hanging.
+        std.sync.Channel.close(a.wake)
+        attempt_wake_queued(a, false)
+        // Shield the single-use code exchange (bounded by `token_timeout_ms`) so cancelling one waiter does not poison concurrent or subsequent uncancelled `redeem`/`wait` calls; `defer` runs with parent cancellation masked so the inner `scope` starts uncancelled.
+        let final_res: Result<Token, Error> = .Err(.Cancelled)
+        {
+            defer {
+                scope {
+                    final_res = match move code_res {
+                        .Ok(code) => try exchange_code(a.provider, code, a.listener.redirect_uri, a.pkce.verifier, a.options.token_timeout_ms)
+                        .Err(err) => .Err(err)
+                    }
+                }
+            }
+        }
+        a.shared.with { mut st =>
+            st.outcome = .Some(final_res.clone())
+        }
+        a.finished.notify_all()
+        if std.tasks.scope_cancelled() {
+            fail Error.Cancelled
+        }
+        return final_res?
+    }
+    // Wait for the winner's exchange to finish.
+    attempt_wait_finished(a)?
+}
+
+/// Waits for the loopback callback (or a concurrent `redeem` call) and exchanges the code for a `Token`.
+pub fn Attempt.wait(a: Attempt) -> Token needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let deadline_ns = callback_deadline(a.options.timeout_ms)
+    loop {
+        if std.tasks.scope_cancelled() {
+            fail Error.Cancelled
+        }
+        let turn_ch = std.sync.Channel.new<()>(1u64)
+        defer std.sync.Channel.release(move turn_ch)
+        let mode: AttemptWaitMode = a.shared.with { mut st =>
+            if st.outcome is .Some(res) {
+                .Done { result: res.clone() }
+            } else if st.exchanging {
+                .Exchanging
+            } else if st.listening {
+                st.wait_queue.push_linear(move turn_ch.sink())
+                .Queued
+            } else {
+                st.listening = true
+                .Listen
+            }
+        }
+        match move mode {
+            .Done { result } => return result?
+            .Exchanging => return attempt_wait_finished(a)?
+            .Queued => {
+                let now = std.sync.wait_clock_ns()
+                if now >= deadline_ns || turn_ch.recv_timeout(deadline_ns - now) is .Err(_) {
+                    if std.tasks.scope_cancelled() { fail Error.Cancelled }
+                    fail Error.TimedOut { detail: "timed out waiting for browser callback" }
+                }
+            }
+            .Listen => {
+                let ver_str = a.pkce.verifier.reveal()
+                defer std.text.zeroize(mut ver_str)
+                let cb_secrets = collect_provider_secrets(a.provider, [ver_str.clone()])
+                defer wipe_str_vec(mut cb_secrets)
+                let waited = {
+                    defer attempt_wake_queued(a, true)
+                    callback_wait_outcome(
+                        a.listener,
+                        a.state,
+                        a.provider.issuer,
+                        a.options.app_name,
+                        deadline_ns,
+                        a.wake,
+                        a.provider.require_iss,
+                        cb_secrets,
+                    )
+                }
+                // Local listener errors, timeouts, and cancellations must NOT seal `Attempt`, so a later `Attempt.redeem` (or another queued `wait`) can still succeed.
+                match move waited {
+                    .LocalError { error } => fail error
+                    .WakeClosed => return attempt_wait_finished(a)?
+                    .Remote { result } => return attempt_finish(a, move result)?
+                }
+            }
+        }
+    }
+}
+
+/// Accepts a callback URL copied from a browser's address bar, validates it with the same checks as the listener, ends any concurrent `wait`, and exchanges the code for a `Token`.
+pub fn Attempt.redeem(a: Attempt, callback_url: str) -> Token needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let trimmed = callback_url.trim()
+    if trimmed.is_empty() {
+        fail Error.Protocol { detail: "callback URL must not be empty" }
+    }
+    if trimmed.contains("#") {
+        fail Error.Protocol { detail: "callback URL must not contain a fragment" }
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            fail Error.Protocol { detail: "callback URL contains invalid characters" }
+        }
+    }
+    let parsed = match try http.parse_url(trimmed) {
+        .Ok(u) => move u
+        .Err(_) => fail Error.Protocol { detail: "callback URL is not valid" }
+    }
+    if !(parsed.scheme is .Http) {
+        fail Error.Protocol { detail: "callback URL must use http" }
+    }
+    let host_part = if parsed.host.contains(":") && !parsed.host.starts_with("[") {
+        "[${parsed.host}]:${parsed.port}"
+    } else {
+        "${parsed.host}:${parsed.port}"
+    }
+    if !is_valid_listener_host(host_part, a.listener.host, a.listener.port) {
+        fail Error.Protocol { detail: "callback URL host or port does not match this login" }
+    }
+    let (path, query) = match try parsed.target.split_once("?") {
+        .Ok(p) => (p.before.clone(), p.after.clone())
+        .Err(_) => (parsed.target.clone(), "")
+    }
+    if path != a.listener.path {
+        fail Error.Protocol { detail: "callback URL path does not match this login" }
+    }
+    let ver_str = a.pkce.verifier.reveal()
+    defer std.text.zeroize(mut ver_str)
+    let cb_secrets = collect_provider_secrets(a.provider, [ver_str.clone()])
+    defer wipe_str_vec(mut cb_secrets)
+    let .Some(code_res) = evaluate_callback_query(query, a.state, a.provider.issuer, a.provider.require_iss, cb_secrets.view_of()) else {
+        fail Error.Protocol { detail: "callback URL state does not match this login" }
+    }
+    attempt_finish(a, move code_res)?
+}
+
+/// Closes the loopback listener and releases resources held by `a`.
+pub fn Attempt.close(move a: Attempt) needs { std.sys.Net } {
+    let Attempt { listener, wake, wake_receiver, shared, finished, .. } = move a
+    callback_close(move listener)
+    std.sync.Receiver.release(move wake_receiver)
+    std.sync.Channel.release(move wake)
+    let inner = std.sync.Mutex.into_inner(move shared)
+    drain_wait_sinks(move inner.wait_queue, false)
+    std.sync.WaitFlag.close(move finished)
+}
+
+/// Runs the complete browser authorization code flow and returns the resulting `Token` without saving it.
+pub fn browser(
+    provider: Provider,
+    options: BrowserOptions = BrowserOptions {},
+) -> Token needs { http.Client, Browser, Prompt, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let attempt = Attempt.start(provider, options)?
+    defer Attempt.close(move attempt)
+    let url = attempt.url()
+    let opened = Browser.open(url)
+    Prompt.show(.OpenUrl { url, opened })
+    attempt.wait()?
+}

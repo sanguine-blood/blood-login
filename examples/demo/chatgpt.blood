@@ -1,0 +1,26 @@
+/// Checks the ChatGPT OAuth login in a private store without contacting the network.
+namespace demo.chatgpt
+
+pub fn chatgpt_provider() -> login.Provider {
+    login.Provider {
+        authorize_url: "https://auth.openai.com/oauth/authorize",
+        token_url: "https://auth.openai.com/oauth/token",
+        client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
+        scopes: ["openid", "profile", "email", "offline_access"],
+        redirect: login.Redirect { host: .Localhost, ports: [1455u16, 1457u16], path: "/auth/callback" },
+        login_needed: ["invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated"],
+    }
+}
+
+pub fn main() fails { login.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let store_path = std.os.args().get(0) ?? "auth.json"
+        let prov = chatgpt_provider()
+        provide { login.FileStore(store_path) } {
+            match login.Store.load("openai-codex")? {
+                .Some(_) => std.sys.Stdio.eprintln("stored login present for ${prov.client_id}")
+                .None => std.sys.Stdio.eprintln("no stored login for ${prov.client_id}")
+            }
+        }
+    }
+}

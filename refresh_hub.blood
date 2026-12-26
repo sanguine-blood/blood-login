@@ -1,0 +1,217 @@
+/// In-process single-flight refresh hub, dead-refresh tracking, and token commit fingerprinting.
+namespace login
+
+/// Cross-process committed refresh marker persisted in `<target>.refresh-<hash>.state` (contains only a monotonic generation and SHA-256 hashes, never secrets).
+priv struct RefreshCommit {
+    priv gen: u64 = 0u64
+    priv replaced_hash: str = ""
+    priv new_hash: str = ""
+}
+
+priv fn secret_sha256_hex(s: Secret) -> str {
+    let raw = s.reveal()
+    defer std.text.zeroize(mut raw)
+    std.enc.hex_str(std.crypto.sha256(raw))
+}
+
+priv fn push_len_prefixed_str(mut out: std.bytes.Bytes, s: str) {
+    let len_txt = std.text.show(s.len())
+    out.push_str(len_txt)
+    out.push_byte(':')
+    out.push_str(s)
+    out.push_byte(';')
+}
+
+priv fn token_commit_fingerprint(tok: Token) -> str {
+    let buf = std.bytes.Bytes.new()
+    let acc = tok.access.reveal()
+    defer std.text.zeroize(mut acc)
+    push_len_prefixed_str(mut buf, acc)
+    match tok.refresh {
+        .Some(r) => {
+            buf.push_byte('1')
+            let rs = r.reveal()
+            defer std.text.zeroize(mut rs)
+            push_len_prefixed_str(mut buf, rs)
+        }
+        .None => buf.push_str("0;")
+    }
+    push_len_prefixed_str(mut buf, tok.kind)
+    match tok.expires {
+        .Some(ts) => {
+            buf.push_byte('1')
+            push_len_prefixed_str(mut buf, std.time.format_rfc3339(ts))
+        }
+        .None => buf.push_str("0;")
+    }
+    buf.push_str(std.text.show(tok.scopes.len()))
+    buf.push_byte(':')
+    for sc in tok.scopes {
+        push_len_prefixed_str(mut buf, sc)
+    }
+    let raw_str = buf.to_str() ?? ""
+    defer std.text.zeroize(mut raw_str)
+    let buf_vec = std.bytes.Bytes.into_vec(move buf)
+    defer std.crypto.Wipe.wipe_in_place(mut buf_vec)
+    std.enc.hex_str(std.crypto.sha256(raw_str))
+}
+
+priv fn is_sha256_hex_64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Outcome delivered from a refresh flight leader to waiting followers.
+/// `refreshed_access_hash` is `.Some(sha256(old_access))` when this leader committed a fresh network refresh via CAS or observed a matching cross-process peer commit via `peer_commit_matches` (and `.None` when returning an already-usable or concurrently saved token).
+priv struct FlightResult {
+    priv outcome: Result<Token, Error>
+    // Only followers may retry a leader's cancellation, and only before the refresh POST.
+    priv cancelled_before_send: bool = false
+    priv refreshed_access_hash: Option<str> = .None
+}
+
+priv struct ActiveFlight {
+    priv id: u64
+    priv account: str
+    priv waiters: Vec<std.sync.Sink<FlightResult>>
+}
+
+priv struct DeadRefresh {
+    priv account: str
+    priv rt: Secret
+    priv tok_fp: str = ""
+    priv reason: str
+    priv mark_gen: u64 = 0u64
+}
+
+priv struct RefreshHub {
+    priv next_id: u64 = 1u64
+    priv dead_gen: u64 = 0u64
+    priv active: Vec<ActiveFlight> = []
+    priv dead: Vec<DeadRefresh> = []
+}
+
+priv fn close_refresh_hub(move hub: std.sync.Mutex<RefreshHub>) {
+    let inner = std.sync.Mutex.into_inner(move hub)
+    for flight in move inner.active {
+        for sink in move flight.waiters {
+            std.sync.Sink.release(move sink)
+        }
+    }
+}
+
+/// Joins an active refresh flight for `account`, or starts a new one.
+/// Returns `> 0` (the new flight id) if the caller is the leader, or `0` if the caller was queued as a follower on `sink`.
+priv fn hub_join(
+    hub: std.sync.Mutex<RefreshHub>,
+    account: str,
+    move sink: std.sync.Sink<FlightResult>,
+) -> u64 {
+    let is_leader = false
+    let flight_id: u64 = 0u64
+    hub.with { mut h =>
+        let found = h.active.find_index({ f => f.account == account })
+        match found {
+            .Some(idx) => {
+                h.active[idx].waiters.push_linear(move sink)
+                is_leader = false
+            }
+            .None => {
+                flight_id = h.next_id
+                h.next_id += 1u64
+                h.active.push_linear(ActiveFlight {
+                    id: flight_id,
+                    account: account.clone(),
+                    waiters: Vec.new_linear<std.sync.Sink<FlightResult>>(),
+                })
+                is_leader = true
+                std.sync.Sink.release(move sink)
+            }
+        }
+    }
+    if is_leader { flight_id } else { 0u64 }
+}
+
+/// Removes `flight_id` under the hub mutex and notifies all waiting followers outside the mutex so channel sends never nest under hub locking.
+priv fn hub_finish(hub: std.sync.Mutex<RefreshHub>, flight_id: u64, outcome: FlightResult) {
+    if flight_id == 0u64 { return }
+    let waiters = Vec.new_linear<std.sync.Sink<FlightResult>>()
+    hub.with { mut h =>
+        let old = std.mem.replace(mut h.active, Vec.new_linear<ActiveFlight>())
+        old.drain_with { move flight =>
+            if flight.id == flight_id {
+                flight.waiters.drain_with { move s => waiters.push_linear(move s) }
+            } else {
+                h.active.push_linear(move flight)
+            }
+        }
+    }
+    waiters.drain_with { move sink =>
+        let _ = sink.try_send(outcome.clone())
+        std.sync.Sink.release(move sink)
+    }
+}
+
+priv fn hub_dead_reason(hub: std.sync.Mutex<RefreshHub>, account: str, rt: Secret, tok_fp: str) -> Option<str> {
+    hub.with { mut h =>
+        for item in h.dead {
+            if item.account == account && item.rt == rt && item.tok_fp == tok_fp {
+                return .Some(item.reason.clone())
+            }
+        }
+        .None
+    }
+}
+
+priv fn hub_dead_gen(hub: std.sync.Mutex<RefreshHub>) -> u64 {
+    hub.with { mut h => h.dead_gen }
+}
+
+priv fn hub_mark_dead(hub: std.sync.Mutex<RefreshHub>, account: str, rt: Secret, tok_fp: str, reason: str) -> u64 {
+    hub.with { mut h =>
+        h.dead_gen += 1u64
+        let gen = h.dead_gen
+        for i in 0u64..h.dead.len() {
+            if h.dead[i].account == account {
+                h.dead[i].rt = rt.clone()
+                h.dead[i].tok_fp = tok_fp.clone()
+                h.dead[i].reason = reason.clone()
+                h.dead[i].mark_gen = gen
+                return gen
+            }
+        }
+        h.dead.push(DeadRefresh { account: account.clone(), rt: rt.clone(), tok_fp: tok_fp.clone(), reason: reason.clone(), mark_gen: gen })
+        gen
+    }
+}
+
+priv fn hub_clear_dead(hub: std.sync.Mutex<RefreshHub>, account: str) {
+    hub.with { mut h =>
+        if h.dead.find_index({ d => d.account == account }) is .Some(i) {
+            let _ = h.dead.try_remove(i)
+        }
+    }
+}
+
+/// Clears `account`'s dead-refresh entry only if it matches `exact_gen`, used to roll back a provisional mark when a retrying `StoreBackend.update` re-invokes its callback.
+priv fn hub_clear_dead_exact(hub: std.sync.Mutex<RefreshHub>, account: str, exact_gen: u64) {
+    hub.with { mut h =>
+        if h.dead.find_index({ d => d.account == account }) is .Some(i) && h.dead[i].mark_gen == exact_gen {
+            let _ = h.dead.try_remove(i)
+        }
+    }
+}
+
+/// Clears `account`'s dead-refresh entry only if it was marked at or before `max_gen`, preventing a writer resuming after an unserialized backend save from erasing a newer dead mark recorded concurrently.
+priv fn hub_clear_dead_up_to(hub: std.sync.Mutex<RefreshHub>, account: str, max_gen: u64) {
+    hub.with { mut h =>
+        if h.dead.find_index({ d => d.account == account }) is .Some(i) && h.dead[i].mark_gen <= max_gen {
+            let _ = h.dead.try_remove(i)
+        }
+    }
+}

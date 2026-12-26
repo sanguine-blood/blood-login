@@ -1,0 +1,113 @@
+/// Path helpers and cross-process refresh commit state file persistence for `FileStore`.
+namespace login
+
+priv fn io_kind_detail(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected end of file"
+        .WouldBlock => "would block"
+        .Other { code } => "os error $code"
+    }
+}
+
+priv fn account_lock_suffix(account: str) -> str {
+    let digest = std.crypto.sha256(account)
+    let hex = std.enc.hex_str(digest)
+    hex[0u64..16u64].clone()
+}
+
+/// Follows symbolic links up to 40 hops so a symlinked store path stays a symlink and writes update its target.
+priv fn resolve_store_path(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() {
+        fail Error.Store { path: "", detail: "store path must not be empty" }
+    }
+    let cur = path.clone()
+    for _ in 0u64..40u64 {
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) if st.kind == .Symlink => {
+                let target = match try std.sys.Fs.read_link(cur) {
+                    .Ok(t) => move t
+                    .Err(e) => fail Error.Store { path: path.clone(), detail: "failed to read symbolic link: ${io_kind_detail(e)}" }
+                }
+                if target.starts_with("/") {
+                    cur = target
+                } else {
+                    let parent = (try std.path.parent(cur)).ok() ?? ""
+                    cur = if parent.is_empty() { target } else { std.path.join(parent, target) }
+                }
+            }
+            .Ok(_) => return cur
+            .Err(e) if e.kind is .NotFound => return cur
+            .Err(e) => fail Error.Store { path: path.clone(), detail: "failed to inspect store path: ${io_kind_detail(e)}" }
+        }
+    }
+    fail Error.Store { path: path.clone(), detail: "too many symbolic links" }
+}
+
+/// Reads and strictly validates `<target>.refresh-<hash>.state`, returning a zero-generation commit only when absent.
+priv fn read_refresh_commit_file(path: str, account: str) -> RefreshCommit needs { std.sys.Fs } fails { Error } {
+    let resolved = resolve_store_path(path)?
+    let state_path = "${resolved}.refresh-${account_lock_suffix(account)}.state"
+    let raw_res = try std.sys.Fs.read_regular_bounded_nofollow(state_path, 512u64)
+    let raw_bytes = match move raw_res {
+        .Ok(b) => move b
+        .Err(e) => {
+            if e.kind is .NotFound { return RefreshCommit {} }
+            fail Error.Store { path: path.clone(), detail: "refresh state file is invalid or unreadable: ${io_kind_detail(e)}" }
+        }
+    }
+    let raw = match try raw_bytes.to_str() {
+        .Ok(s) => move s
+        .Err(_) => fail Error.Store { path: path.clone(), detail: "refresh state file contains invalid UTF-8" }
+    }
+    let lines: Vec<str> = []
+    for part in raw.split("\n") { lines.push(part.clone()) }
+    let valid_line_count = lines.len() == 3u64 || (lines.len() == 4u64 && lines[3].is_empty())
+    if !valid_line_count {
+        fail Error.Store { path: path.clone(), detail: "refresh state file is corrupt" }
+    }
+    let gen_opt: Option<u64> = try std.num.parse_u64(lines[0])
+    let .Some(gen) = gen_opt else {
+        fail Error.Store { path: path.clone(), detail: "refresh state file has invalid generation" }
+    }
+    if gen == std.u64.MAX {
+        fail Error.Store { path: path.clone(), detail: "refresh state file has invalid generation" }
+    }
+    if !is_sha256_hex_64(lines[1]) || !is_sha256_hex_64(lines[2]) {
+        fail Error.Store { path: path.clone(), detail: "refresh state file has invalid hash" }
+    }
+    RefreshCommit { gen, replaced_hash: lines[1].clone(), new_hash: lines[2].clone() }
+}
+
+/// Atomically writes `<target>.refresh-<hash>.state` at mode `0600` while holding the per-account refresh lock.
+priv fn write_refresh_commit_file(
+    path: str,
+    account: str,
+    commit: RefreshCommit,
+) needs { std.sys.Fs } fails { Error } {
+    let resolved = resolve_store_path(path)?
+    let state_path = "${resolved}.refresh-${account_lock_suffix(account)}.state"
+    match try std.sys.Fs.lstat(state_path) {
+        .Ok(st) if st.kind != .File => {
+            fail Error.Store { path: path.clone(), detail: "refresh state path is not a regular file" }
+        }
+        .Ok(_) => ()
+        .Err(e) if e.kind is .NotFound => ()
+        .Err(e) => fail Error.Store { path: path.clone(), detail: "failed to inspect refresh state: ${io_kind_detail(e)}" }
+    }
+    let next_gen = read_refresh_commit_file(path, account)?.gen + 1u64
+    let text = "${next_gen}\n${commit.replaced_hash}\n${commit.new_hash}\n"
+    let bytes = std.bytes.of_str(text)
+    if (try std.sys.Fs.write(state_path, bytes)) is .Err(e) {
+        fail Error.Store { path: path.clone(), detail: "failed to write refresh state: ${io_kind_detail(e)}" }
+    }
+    enforce_mode_0600(state_path, path)?
+}

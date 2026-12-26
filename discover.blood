@@ -1,0 +1,207 @@
+/// OAuth 2.0 Authorization Server Metadata (RFC 8414) and OpenID Connect Discovery.
+namespace login
+
+/// Endpoints and metadata discovered from an authorization server issuer URL.
+@derive(std.Eq)
+pub struct Discovery {
+    pub issuer: str
+    pub authorize_url: str = ""
+    pub token_url: str
+    pub device_url: str = ""
+    pub revoke_url: str = ""
+    pub scopes_supported: Vec<str> = []
+    pub token_endpoint_auth_methods: Vec<str> = []
+    pub iss_parameter_supported: bool = false
+}
+
+impl std.Show for Discovery {
+    fn show(d: Discovery, mut s: str) {
+        s.push("Discovery { issuer: ")
+        s.push(sanitize_text(d.issuer))
+        s.push(", authorize_url: ")
+        s.push(sanitize_text(d.authorize_url))
+        s.push(", token_url: ")
+        s.push(sanitize_text(d.token_url))
+        s.push(", device_url: ")
+        s.push(sanitize_text(d.device_url))
+        s.push(", revoke_url: ")
+        s.push(sanitize_text(d.revoke_url))
+        s.push(", scopes_supported: [")
+        for i in 0u64..d.scopes_supported.len() {
+            if i > 0u64 { s.push(", ") }
+            s.push(sanitize_text(d.scopes_supported[i]))
+        }
+        s.push("], token_endpoint_auth_methods: [")
+        for i in 0u64..d.token_endpoint_auth_methods.len() {
+            if i > 0u64 { s.push(", ") }
+            s.push(sanitize_text(d.token_endpoint_auth_methods[i]))
+        }
+        s.push("], iss_parameter_supported: ")
+        s.push(if d.iss_parameter_supported { "true" } else { "false" })
+        s.push(" }")
+    }
+}
+
+/// Builds a `Provider` from discovered metadata and `client_id`.
+pub fn Discovery.provider(d: Discovery, client_id: str) -> Provider {
+    Provider {
+        authorize_url: d.authorize_url.clone(),
+        token_url: d.token_url.clone(),
+        device_url: d.device_url.clone(),
+        revoke_url: d.revoke_url.clone(),
+        issuer: d.issuer.clone(),
+        client_id: client_id.clone(),
+        require_iss: d.iss_parameter_supported,
+    }
+}
+
+priv fn discovery_origin_and_path(u: http.Url) -> (str, str) {
+    let scheme = match u.scheme {
+        .Https => "https"
+        .Http => "http"
+    }
+    let default_port = match u.scheme {
+        .Https => 443u16
+        .Http => 80u16
+    }
+    let host_part = if u.host.contains(":") && !u.host.starts_with("[") {
+        "[${u.host}]"
+    } else {
+        u.host.clone()
+    }
+    let origin = if u.port == default_port {
+        "${scheme}://${host_part}"
+    } else {
+        "${scheme}://${host_part}:${u.port}"
+    }
+    let path = u.target.clone()
+    while path.ends_with("/") {
+        path = path[0u64..path.len() - 1u64].clone()
+    }
+    (origin, path)
+}
+
+priv fn fetch_discovery_doc(url: str, timeout_ms: u64) -> (u16, str) needs { http.Client } fails { Error } {
+    let req = match try {
+        http.ClientRequest.get(url)
+            .with_header("Accept", "application/json")?
+            .with_header("Connection", "close")?
+            .with_timeout(endpoint_timeout(timeout_ms))
+            .with_max_response_bytes(MAX_ENDPOINT_RESPONSE_BYTES)
+    } {
+        .Ok(r) => move r
+        .Err(_) => fail Error.InvalidConfig { detail: "failed to construct discovery request" }
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => move r
+        .Err(e) => fail map_client_error(e, "discovery", [])
+    }
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        fail Error.Http { detail: "discovery redirect refused (HTTP ${resp.status})" }
+    }
+    (resp.status, std.text.from_utf8_lossy(resp.body.view_of()))
+}
+
+priv fn json_str_list(keys: [str], values: [std.json.Value], wanted: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if json_obj_get(keys, values, wanted) is .Some(.List { items }) {
+        for item in items.view_of() {
+            if item is .Str { value } {
+                let clean = sanitize_text(value)
+                if !clean.is_empty() {
+                    out.push(clean)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn optional_discovery_url(
+    ks: [str],
+    vs: [std.json.Value],
+    field: str,
+    allow_loopback_http: bool,
+) -> str fails { Error } {
+    match json_obj_get(ks, vs, field) {
+        .None => ""
+        .Some(.Str { value }) => {
+            if !value.is_empty() {
+                let _ = validate_server_url(value, field, false, allow_loopback_http)?
+            }
+            value
+        }
+        _ => fail Error.Protocol { detail: "discovery $field must be a string" }
+    }
+}
+
+priv fn parse_discovery_doc(expected_issuer: str, body: str, allow_loopback_http: bool) -> Discovery fails { Error } {
+    let root = match try std.json.decode<std.json.Value>(body) {
+        .Ok(v) => move v
+        .Err(_) => fail Error.Protocol { detail: "discovery document is not valid JSON" }
+    }
+    let .Object { keys, values } = move root else {
+        fail Error.Protocol { detail: "discovery document is not a JSON object" }
+    }
+    let ks = keys.view_of()
+    let vs = values.view_of()
+    let doc_issuer = match json_obj_str(ks, vs, "issuer") {
+        .Some(v) if !v.is_empty() => v
+        _ => fail Error.Protocol { detail: "discovery document missing issuer" }
+    }
+    if doc_issuer != expected_issuer {
+        fail Error.Protocol { detail: "discovery issuer mismatch: expected '${sanitize_text(expected_issuer)}', got '${sanitize_text(doc_issuer)}'" }
+    }
+    let token_url = match json_obj_str(ks, vs, "token_endpoint") {
+        .Some(v) if !v.is_empty() => v
+        _ => fail Error.Protocol { detail: "discovery document missing token_endpoint" }
+    }
+    let _ = validate_server_url(token_url, "token_endpoint", false, allow_loopback_http)?
+
+    let authorize_url = optional_discovery_url(ks, vs, "authorization_endpoint", allow_loopback_http)?
+    let device_url = optional_discovery_url(ks, vs, "device_authorization_endpoint", allow_loopback_http)?
+    let revoke_url = optional_discovery_url(ks, vs, "revocation_endpoint", allow_loopback_http)?
+    if authorize_url.is_empty() && device_url.is_empty() {
+        fail Error.Protocol { detail: "discovery document missing authorization_endpoint" }
+    }
+    let iss_supported = match json_obj_get(ks, vs, "authorization_response_iss_parameter_supported") {
+        .None => false
+        .Some(.Bool { value }) => value
+        _ => fail Error.Protocol { detail: "discovery authorization_response_iss_parameter_supported must be a boolean" }
+    }
+    Discovery {
+        issuer: doc_issuer,
+        authorize_url,
+        token_url,
+        device_url,
+        revoke_url,
+        scopes_supported: json_str_list(ks, vs, "scopes_supported"),
+        token_endpoint_auth_methods: json_str_list(ks, vs, "token_endpoint_auth_methods_supported"),
+        iss_parameter_supported: iss_supported,
+    }
+}
+
+/// Discovers authorization server metadata from `issuer`, trying RFC 8414 first and falling back to OpenID Connect Discovery.
+pub fn discover(issuer: str, timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS) -> Discovery needs { http.Client } fails { Error } {
+    if issuer.contains("?") || issuer.contains("#") {
+        fail Error.InvalidConfig { detail: "issuer URL must not contain a query or fragment" }
+    }
+    let parsed = validate_url(issuer, "issuer")?
+    let allow_loopback_http = parsed.scheme is .Http
+    let (origin, path) = discovery_origin_and_path(parsed)
+    let rfc8414_url = "${origin}/.well-known/oauth-authorization-server${path}"
+    let oidc_url = "${origin}${path}/.well-known/openid-configuration"
+
+    let (status1, body1) = fetch_discovery_doc(rfc8414_url, timeout_ms)?
+    if status1 == 200u16 {
+        return parse_discovery_doc(issuer, body1, allow_loopback_http)?
+    }
+    if status1 != 404u16 && status1 != 405u16 {
+        fail Error.Http { detail: "discovery endpoint returned HTTP $status1" }
+    }
+    let (status2, body2) = fetch_discovery_doc(oidc_url, timeout_ms)?
+    if status2 != 200u16 {
+        fail Error.Http { detail: "discovery endpoint returned HTTP $status2" }
+    }
+    parse_discovery_doc(issuer, body2, allow_loopback_http)?
+}

@@ -1,0 +1,388 @@
+/// Loopback HTTP callback listener for the OAuth 2.0 browser authorization code flow (RFC 8252).
+namespace login
+
+priv const MAX_CALLBACK_HEAD_BYTES: u64 = 16_384u64
+priv const MAX_CALLBACK_CONNS: u64 = 64u64
+priv const MAX_ACCEPT_BATCH: u64 = 16u64
+priv const CALLBACK_CONN_TIMEOUT_NS: u64 = 10_000_000_000u64
+
+// Stores raw fds rather than `std.os.Fd` so `CallbackListener` and `Attempt` stay `Shareable` across `fork { attempt.wait() }` and concurrent `attempt.redeem()`.
+priv struct CallbackListener {
+    priv v4_raw: i32
+    priv v6_raw: i32 = -1i32
+    priv port: u16
+    priv host: RedirectHost
+    priv path: str
+    priv redirect_uri: str
+}
+
+priv fn normalize_redirect_path(path: str) -> str fails { Error } {
+    let p = if path.is_empty() { "/callback" } else { path.clone() }
+    if !p.starts_with("/") {
+        fail Error.InvalidConfig { detail: "redirect path must start with '/'" }
+    }
+    for i in 0u64..p.len() {
+        let b = p.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 || b == '?' || b == '#' {
+            fail Error.InvalidConfig { detail: "redirect path contains invalid characters" }
+        }
+    }
+    p
+}
+
+priv fn is_ipv6_unavailable_error(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Other { code } =>
+            code == std.os.EAFNOSUPPORT
+                || code == std.os.EPROTONOSUPPORT
+                || code == std.os.EADDRNOTAVAIL
+        _ => false
+    }
+}
+
+priv fn is_addr_in_use_error(e: std.sys.IoError) -> bool {
+    e.kind is .Other { code } && code == std.os.EADDRINUSE
+}
+
+priv fn bind_v4_and_optional_v6(
+    host: RedirectHost,
+    req_port: u16,
+) -> (i32, i32, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let tries: u64 = if req_port == 0u16 && host == .Localhost { 5u64 } else { 1u64 }
+    let opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 128 }
+    let last_err: Option<std.sys.IoError> = .None
+    for _ in 0u64..tries {
+        let v4 = std.sys.Net.listen(std.sys.SocketAddr.localhost(req_port), opts)?
+        let bound_port = match try std.sys.Net.local_port(v4) {
+            .Ok(p) => p
+            .Err(e) => {
+                std.sys.Net.close(move v4) ?? ()
+                fail e
+            }
+        }
+        if (try std.sys.Net.set_nonblocking(v4, true)) is .Err(e) {
+            std.sys.Net.close(move v4) ?? ()
+            fail e
+        }
+        if host == .Ip {
+            return (std.os.into_raw(move v4), -1i32, bound_port)
+        }
+        let v6_res = try std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(bound_port), opts)
+        match move v6_res {
+            .Ok(v6) => {
+                if (try std.sys.Net.set_nonblocking(v6, true)) is .Err(e) {
+                    std.sys.Net.close(move v6) ?? ()
+                    std.sys.Net.close(move v4) ?? ()
+                    fail e
+                }
+                return (std.os.into_raw(move v4), std.os.into_raw(move v6), bound_port)
+            }
+            .Err(e) => {
+                if is_addr_in_use_error(e) {
+                    std.sys.Net.close(move v4) ?? ()
+                    if req_port != 0u16 { fail e }
+                    last_err = .Some(e)
+                } else if is_ipv6_unavailable_error(e) {
+                    // Host lacks IPv6 loopback (e.g. IPv4-only container); keep IPv4 listener.
+                    return (std.os.into_raw(move v4), -1i32, bound_port)
+                } else {
+                    std.sys.Net.close(move v4) ?? ()
+                    fail e
+                }
+            }
+        }
+    }
+    match last_err {
+        .Some(e) => fail e
+        .None => fail std.sys.IoError { kind: .Other { code: std.os.EADDRINUSE }, path: "" }
+    }
+}
+
+priv fn callback_bind(redirect: Redirect) -> CallbackListener needs { std.sys.Net } fails { Error } {
+    let path = normalize_redirect_path(redirect.path)?
+    let candidates: Vec<u16> = if redirect.ports.is_empty() { [0u16] } else { redirect.ports.clone() }
+    let last_err: Option<std.sys.IoError> = .None
+    for p in candidates {
+        match try bind_v4_and_optional_v6(redirect.host, p) {
+            .Ok((v4_raw, v6_raw, bound_port)) => {
+                let host_str = match redirect.host {
+                    .Ip => "127.0.0.1"
+                    .Localhost => "localhost"
+                }
+                return CallbackListener {
+                    v4_raw,
+                    v6_raw,
+                    port: bound_port,
+                    host: redirect.host,
+                    path: path.clone(),
+                    redirect_uri: "http://${host_str}:${bound_port}${path}",
+                }
+            }
+            .Err(e) => { last_err = .Some(e) }
+        }
+    }
+    let detail = match last_err {
+        .Some(e) if !is_addr_in_use_error(e) => "failed to bind callback listener: ${io_kind_detail(e)}"
+        _ => "all configured callback ports are in use"
+    }
+    fail Error.BindFailed {
+        ports: redirect.ports.clone(),
+        detail,
+    }
+}
+
+priv fn callback_close(move l: CallbackListener) needs { std.sys.Net } {
+    let CallbackListener { v4_raw, v6_raw, .. } = move l
+    if v4_raw >= 0i32 {
+        std.sys.Net.close(std.os.from_raw(v4_raw)) ?? ()
+    }
+    if v6_raw >= 0i32 {
+        std.sys.Net.close(std.os.from_raw(v6_raw)) ?? ()
+    }
+}
+
+priv fn cb_slot_close(move slot: std.sync.IoSlot) needs { std.sys.Poll } {
+    std.sync.IoSlot.close(move slot) ?? ()
+}
+
+priv fn cb_ready(fd: std.os.Fd, want: std.sys.InterestFlag, deadline_ns: u64) -> bool needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    defer cb_slot_close(move slot)
+    try {
+        let src = slot.io(fd.borrow(), std.sys.Interest.of(want))?
+        std.sync.wait_any(mut slot, [src], .Some(deadline_ns))? is .Some
+    } catch {
+        std.sys.IoError { .. } | std.tasks.Cancelled {} => false
+    }
+}
+
+priv fn cb_send_all(conn: std.os.Fd, text: str, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(text)
+    let at: u64 = 0u64
+    while at < tx.len() {
+        if !cb_ready(conn, .Writable, deadline_ns) { return }
+        let n = std.sys.Net.send_from(conn, tx, at) ?? return
+        if n == 0u64 { return }
+        at += n
+    }
+}
+
+priv fn cb_serve_conn(
+    raw_conn: i32,
+    expect: CallbackExpect,
+    deadline_ns: u64,
+    done_ch: std.sync.Channel<Result<Secret, Error>>,
+    active_conns: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll } {
+    defer { let _ = active_conns.fetch_sub(1u64, .AcqRel) }
+    let conn = std.os.from_raw(raw_conn)
+    defer { std.sys.Net.close(move conn) ?? () }
+    std.sys.Net.set_nonblocking(conn, true) ?? ()
+    let read_deadline = std.num.min<u64>(deadline_ns, std.sync.wait_clock_ns() + CALLBACK_CONN_TIMEOUT_NS)
+    let buf = std.bytes.Bytes.new()
+    let oversized = false
+    let head_end: u64 = 0u64
+    let got_head = false
+    loop {
+        let end_at = std.bytes.find(buf, 0u64, buf.len(), b"\r\n\r\n")
+        if end_at < buf.len() {
+            if end_at + 4u64 > MAX_CALLBACK_HEAD_BYTES {
+                oversized = true
+            } else {
+                head_end = end_at
+            }
+            got_head = true
+            break
+        }
+        if buf.len() > MAX_CALLBACK_HEAD_BYTES {
+            oversized = true
+            got_head = true
+            break
+        }
+        if !cb_ready(conn, .Readable, read_deadline) {
+            return
+        }
+        let ask = std.num.min<u64>(4096u64, MAX_CALLBACK_HEAD_BYTES + 1u64 - buf.len())
+        let n = std.sys.Net.recv_upto(conn, mut buf, ask) ?? return
+        if n == 0u64 {
+            return
+        }
+    }
+    if !got_head { return }
+    let head = if oversized { "" } else { std.text.from_utf8_lossy(buf.view_of()[0u64..head_end]) }
+    let decision = evaluate_callback_request(head, oversized, expect)
+    let write_limit = std.num.min<u64>(deadline_ns, std.sync.wait_clock_ns() + 2_000_000_000u64)
+    cb_send_all(conn, decision.response, write_limit)
+    if move decision.outcome is .Some(res) {
+        let _ = done_ch.try_send(move res)
+    }
+}
+
+priv fn cb_worker_loop(
+    conn_ch: std.sync.Channel<i32>,
+    expect: CallbackExpect,
+    deadline_ns: u64,
+    done_ch: std.sync.Channel<Result<Secret, Error>>,
+    active_conns: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let .Ok(raw_conn) = (try conn_ch.recv()) else { break }
+        cb_serve_conn(raw_conn, expect, deadline_ns, done_ch, active_conns)
+    }
+}
+
+priv fn cb_ready_listener_raw(l: CallbackListener, idx: u32) -> i32 {
+    if idx == 0u32 { l.v4_raw } else if idx == 3u32 && l.v6_raw >= 0i32 { l.v6_raw } else { -1i32 }
+}
+
+/// Accepts up to `MAX_ACCEPT_BATCH` ready connections, closing any that exceed `MAX_CALLBACK_CONNS` immediately.
+priv fn cb_accept_bounded(
+    raw_listener: i32,
+    conn_ch: std.sync.Channel<i32>,
+    active_conns: std.sync.Atomic<u64>,
+) -> u64 needs { std.sys.Net } {
+    let queued: u64 = 0u64
+    let lfd = std.os.from_raw(raw_listener)
+    defer { let _ = std.os.into_raw(move lfd) }
+    for _ in 0u64..MAX_ACCEPT_BATCH {
+        let .Ok(conn) = (try std.sys.Net.accept_nonblocking(lfd)) else { break }
+        let prev = active_conns.fetch_add(1u64, .AcqRel)
+        if prev >= MAX_CALLBACK_CONNS {
+            let _ = active_conns.fetch_sub(1u64, .AcqRel)
+            std.sys.Net.close(move conn) ?? ()
+            continue
+        }
+        let raw = std.os.into_raw(move conn)
+        if conn_ch.try_send(raw) is .Ok(_) {
+            queued += 1u64
+        } else {
+            let _ = active_conns.fetch_sub(1u64, .AcqRel)
+            std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+        }
+    }
+    queued
+}
+
+priv fn cb_drain_queued_fds(conn_ch: std.sync.Channel<i32>) needs { std.sys.Net } {
+    std.sync.Channel.close(conn_ch)
+    loop {
+        let .Ok(raw) = conn_ch.try_recv() else { break }
+        std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+    }
+}
+
+priv enum CallbackWaitOutcome {
+    Remote { result: Result<Secret, Error> },
+    WakeClosed,
+    LocalError { error: Error },
+}
+
+priv fn cb_poll_loop(
+    l: CallbackListener,
+    expect: CallbackExpect,
+    deadline_ns: u64,
+    done_ch: std.sync.Channel<Result<Secret, Error>>,
+    done_rx: std.sync.Receiver<Result<Secret, Error>>,
+    ext_rx: std.sync.Receiver<Result<Secret, Error>>,
+) -> CallbackWaitOutcome needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let v4_fd = std.os.from_raw(l.v4_raw)
+    defer { let _ = std.os.into_raw(move v4_fd) }
+    let active_conns = std.sync.Atomic.new(0u64)
+    let conn_ch = std.sync.Channel.new<i32>(MAX_CALLBACK_CONNS)
+    defer std.sync.Channel.release(move conn_ch)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        defer {
+            cb_drain_queued_fds(conn_ch)
+            workers.drain_with { move t => std.tasks.Task.cancel(move t) }
+        }
+        let slot = std.sync.IoSlot.new()
+        defer cb_slot_close(move slot)
+        let v4_src = match try slot.io(v4_fd.borrow(), std.sys.Interest.of(.Readable)) {
+            .Ok(s) => s
+            .Err(_) => return .LocalError { error: Error.Http { detail: "failed to poll callback listener" } }
+        }
+        let done_src = slot.chan(done_rx)
+        let ext_src = slot.chan(ext_rx)
+        let sources: Vec<std.sync.WaitSource> = [v4_src, done_src.source(), ext_src.source()]
+        if l.v6_raw >= 0i32 {
+            let v6_fd = std.os.from_raw(l.v6_raw)
+            defer { let _ = std.os.into_raw(move v6_fd) }
+            match try slot.io(v6_fd.borrow(), std.sys.Interest.of(.Readable)) {
+                .Ok(s6) => sources.push(s6)
+                .Err(_) => {
+                    let _ = slot.remove_chan(move done_src)
+                    let _ = slot.remove_chan(move ext_src)
+                    return .LocalError { error: Error.Http { detail: "failed to poll IPv6 callback listener" } }
+                }
+            }
+        }
+        let final_res: CallbackWaitOutcome = loop {
+            if slot.chan_recv(done_src) is .Ok(r) { break .Remote { result: move r } }
+            let ext_got = slot.chan_recv(ext_src)
+            match ext_got {
+                .Ok(r) => break .Remote { result: r.clone() }
+                .Err(.Closed) => break .WakeClosed
+                .Err(.Empty) => ()
+            }
+            let waited = try {
+                std.sync.wait_any(mut slot, sources.view_of(), .Some(deadline_ns))?
+            } catch {
+                std.tasks.Cancelled {} => break .LocalError { error: Error.Cancelled }
+                std.sys.IoError { .. } => break .LocalError { error: Error.Http { detail: "callback poll failed" } }
+            }
+            let .Some(idx) = waited else {
+                break .LocalError { error: Error.TimedOut { detail: "timed out waiting for browser callback" } }
+            }
+            let listen_raw = cb_ready_listener_raw(l, idx)
+            if listen_raw < 0i32 { continue }
+            let _ = cb_accept_bounded(listen_raw, conn_ch, active_conns)
+            let target = std.num.min<u64>(MAX_CALLBACK_CONNS, active_conns.load(.Acquire))
+            while workers.len() < target {
+                workers.push_linear(fork {
+                    cb_worker_loop(conn_ch, expect, deadline_ns, done_ch, active_conns)
+                })
+            }
+        }
+        let _ = slot.remove_chan(move done_src)
+        let _ = slot.remove_chan(move ext_src)
+        final_res
+    }
+}
+
+priv fn callback_deadline(timeout_ms: u64) -> u64 {
+    let wait_ms = if timeout_ms > 0u64 { timeout_ms } else { 300_000u64 }
+    std.u64.saturating_add(std.sync.wait_clock_ns(), std.u64.saturating_mul(wait_ms, 1_000_000u64))
+}
+
+/// Waits for a valid callback on `l` or an external wake on `external_wake`, distinguishing remote outcomes from local listener failures so local errors never seal an `Attempt`.
+priv fn callback_wait_outcome(
+    l: CallbackListener,
+    expected_state: str,
+    expected_issuer: str,
+    app_name: str,
+    deadline_ns: u64,
+    external_wake: std.sync.Channel<Result<Secret, Error>>,
+    require_iss: bool = false,
+    secrets: Vec<str> = [],
+) -> CallbackWaitOutcome needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let done_ch = std.sync.Channel.unbounded<Result<Secret, Error>>()
+    defer std.sync.Channel.release(move done_ch)
+    let expect = CallbackExpect {
+        host: l.host,
+        port: l.port,
+        path: l.path.clone(),
+        state: expected_state.clone(),
+        issuer: expected_issuer.clone(),
+        app_name: app_name.clone(),
+        require_iss,
+        secrets: secrets.clone(),
+    }
+    defer wipe_str_vec(mut expect.secrets)
+    std.sync.Channel.with_receiver(done_ch, { done_rx =>
+        std.sync.Channel.with_receiver(external_wake, { ext_rx =>
+            cb_poll_loop(l, expect, deadline_ns, done_ch, done_rx, ext_rx)
+        })
+    })
+}

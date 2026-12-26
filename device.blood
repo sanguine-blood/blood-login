@@ -1,0 +1,274 @@
+/// OAuth 2.0 Device Authorization Grant flow (RFC 8628).
+namespace login
+
+/// Options for the RFC 8628 device authorization flow.
+@derive(std.Eq, std.Show, Copy)
+pub struct DeviceOptions {
+    /// Per-request timeout for device and token endpoint calls (default: 20 seconds).
+    pub token_timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS
+    /// Maximum backoff interval in seconds on connection errors (default: 60 seconds).
+    pub max_backoff_secs: u64 = 60u64
+}
+
+priv struct DeviceAuthResponse {
+    priv device_code: Secret
+    priv user_code: str
+    priv verification_uri: str
+    priv verification_uri_complete: Option<str>
+    priv expires_in_secs: u64
+    priv interval_secs: u64
+}
+
+priv fn parse_device_verification_uris(
+    ks: [str],
+    vs: [std.json.Value],
+    allow_loopback_http: bool,
+) -> (str, Option<str>) fails { Error } {
+    // RFC 8628 uses `verification_uri`; Google uses `verification_url`. Both may include SPA `#fragment` routes.
+    let v_uri_opt: Option<str> = match json_obj_str(ks, vs, "verification_uri") {
+        .Some(u) => .Some(u)
+        .None => json_obj_str(ks, vs, "verification_url")
+    }
+    let verification_uri = match v_uri_opt {
+        .Some(u) if !u.is_empty() => u
+        _ => fail Error.Protocol { detail: "device authorization response missing verification_uri" }
+    }
+    let _ = validate_server_url(verification_uri, "verification_uri", true, allow_loopback_http)?
+    let complete: Option<str> = match json_obj_get(ks, vs, "verification_uri_complete") {
+        .None => .None
+        .Some(.Str { value }) if value.is_empty() => .None
+        .Some(.Str { value }) => {
+            let _ = validate_server_url(value, "verification_uri_complete", true, allow_loopback_http)?
+            .Some(value)
+        }
+        _ => fail Error.Protocol { detail: "device authorization response verification_uri_complete must be a string" }
+    }
+    (verification_uri, complete)
+}
+
+priv fn parse_device_timings(ks: [str], vs: [std.json.Value]) -> (u64, u64) fails { Error } {
+    let expires_in_secs: u64 = match json_obj_get(ks, vs, "expires_in") {
+        .Some(v) => match parse_expires_seconds(v) {
+            .Some(s) => s.to_u64()
+            .None => fail Error.Protocol { detail: "device authorization response has invalid expires_in" }
+        }
+        .None => fail Error.Protocol { detail: "device authorization response missing expires_in" }
+    }
+    let interval_secs: u64 = match json_obj_get(ks, vs, "interval") {
+        .Some(v) => match parse_expires_seconds(v) {
+            .Some(s) => s.to_u64()
+            .None => 5u64
+        }
+        .None => 5u64
+    }
+    (expires_in_secs, interval_secs)
+}
+
+priv fn parse_device_auth_response(
+    status: u16,
+    body: str,
+    secrets: [str],
+    allow_loopback_http: bool = true,
+) -> DeviceAuthResponse fails { Error } {
+    if status >= 300u16 && status < 400u16 {
+        fail Error.Http { detail: "device endpoint redirect refused (HTTP $status)" }
+    }
+    let root = decode_json_object(status, body, "device authorization response", "device endpoint")?
+    let .Object { keys, values } = move root else {
+        fail Error.Protocol { detail: "device authorization response is not a JSON object" }
+    }
+    let ks = keys.view_of()
+    let vs = values.view_of()
+    let all_secrets = collect_all_response_secrets(ks, vs, secrets)
+    defer wipe_str_vec(mut all_secrets)
+    let device_code_str = json_obj_str(ks, vs, "device_code") ?? ""
+    defer std.text.zeroize(mut device_code_str)
+    if parse_oauth_error_from_obj(status, ks, vs, all_secrets.view_of(), { _code => device_code_str.is_empty() }) is .Some(ce) {
+        fail ce.error
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail Error.Http { detail: "device endpoint returned HTTP $status" }
+    }
+    if device_code_str.is_empty() {
+        fail Error.Protocol { detail: "device authorization response missing device_code" }
+    }
+    let user_code = match json_obj_str(ks, vs, "user_code") {
+        .Some(uc) => {
+            let clean = sanitize_text(uc)
+            if clean.is_empty() {
+                fail Error.Protocol { detail: "device authorization response missing user_code" }
+            }
+            clean
+        }
+        .None => fail Error.Protocol { detail: "device authorization response missing user_code" }
+    }
+    let (verification_uri, verification_uri_complete) = parse_device_verification_uris(ks, vs, allow_loopback_http)?
+    let complete_leaks = verification_uri_complete is .Some(u) && text_contains_secret(u, all_secrets.view_of())
+    if text_contains_secret(user_code, all_secrets.view_of())
+        || text_contains_secret(verification_uri, all_secrets.view_of())
+        || complete_leaks
+    {
+        fail Error.Protocol { detail: "device authorization response contains secret in prompt field" }
+    }
+    let (expires_in_secs, interval_secs) = parse_device_timings(ks, vs)?
+    DeviceAuthResponse {
+        device_code: Secret.new(device_code_str),
+        user_code,
+        verification_uri,
+        verification_uri_complete,
+        expires_in_secs,
+        interval_secs,
+    }
+}
+
+/// Sleeps for `wait_ns`: uses cancellable `std.tasks.sleep` on a live monotonic clock and `Clock.sleep` on controlled virtual clocks.
+priv fn device_sleep(wait_ns: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    if std.tasks.scope_cancelled() {
+        fail Error.Cancelled
+    }
+    if wait_ns == 0u64 { return }
+    // Live OS monotonic clocks track `wait_clock_ns()` within 1 s, whereas virtual test clocks start from a synthetic epoch and require `Clock.sleep` to advance virtual time.
+    let c0 = std.sys.Clock.now()
+    let m0 = std.sync.wait_clock_ns()
+    let diff = if c0 >= m0 { c0 - m0 } else { m0 - c0 }
+    if diff < 1_000_000_000u64 {
+        if (try std.tasks.sleep(std.time.nanos(wait_ns))) is .Err(_) {
+            fail Error.Cancelled
+        }
+        return
+    }
+    std.sys.Clock.sleep(std.time.nanos(wait_ns))
+    if std.tasks.scope_cancelled() {
+        fail Error.Cancelled
+    }
+}
+
+priv enum DevicePollStep {
+    Done { token: Token },
+    Pending,
+    SlowDown,
+    Backoff { timed_out: bool },
+}
+
+priv fn classify_device_poll_error(status: u16, move ce: ClassifiedError) -> DevicePollStep fails { Error } {
+    match move ce.error {
+        .OAuth { code, description, .. } => {
+            if ce.raw_code == "authorization_pending" || (status == 428u16 && ce.raw_code == "precondition_required") {
+                return .Pending
+            }
+            if ce.raw_code == "slow_down" { return .SlowDown }
+            if ce.raw_code == "access_denied" { fail Error.Denied { code, description } }
+            if ce.raw_code == "expired_token" { fail Error.Expired }
+            fail Error.OAuth { code, description, status }
+        }
+        .Http { .. } if status == 428u16 => .Pending
+        .Http { .. } if status == 502u16 || status == 503u16 || status == 504u16 => .Backoff { timed_out: false }
+        other => fail other
+    }
+}
+
+priv fn device_poll_once(
+    provider: Provider,
+    device_code: Secret,
+    timeout_ms: u64,
+) -> DevicePollStep needs { http.Client, std.sys.Clock } fails { Error } {
+    let dc_str = device_code.reveal()
+    defer std.text.zeroize(mut dc_str)
+    let poll_secrets = collect_provider_secrets(provider, [dc_str.clone()])
+    defer wipe_str_vec(mut poll_secrets)
+    let poll_pairs: Vec<(str, str)> = [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ("device_code", dc_str.clone()),
+    ]
+    defer wipe_pairs(mut poll_pairs)
+    push_provider_token_params(mut poll_pairs, provider)
+    match try post_form_raw(provider.token_url, provider, poll_pairs.view_of(), timeout_ms, "token endpoint", poll_secrets.view_of()) {
+        .Ok((status, body)) => match try parse_token_reply(provider, poll_pairs.view_of(), provider.scopes, status, body, std.sys.Clock.wall(), poll_secrets.view_of()) {
+            .Ok(token) => .Done { token }
+            .Err(ce) => classify_device_poll_error(status, move ce)?
+        }
+        .Err(pe) if pe.transient => .Backoff { timed_out: pe.err is .TimedOut { .. } }
+        .Err(pe) => fail pe.err
+    }
+}
+
+priv fn next_device_backoff(backoff_secs: u64, interval_secs: u64, max_backoff: u64) -> u64 {
+    if backoff_secs == 0u64 {
+        interval_secs
+    } else {
+        std.num.max<u64>(interval_secs, std.num.min<u64>(max_backoff, std.u64.saturating_mul(backoff_secs, 2u64)))
+    }
+}
+
+/// Runs the RFC 8628 device authorization flow and returns the resulting `Token` without saving it.
+pub fn device(
+    provider: Provider,
+    options: DeviceOptions = DeviceOptions {},
+) -> Token needs { http.Client, Prompt, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    validate_provider_urls(provider)?
+    if provider.device_url.is_empty() {
+        fail Error.InvalidConfig { detail: "device_url must not be empty" }
+    }
+    let dev_parsed = validate_url(provider.device_url, "device_url")?
+    let allow_loopback_http = dev_parsed.scheme is .Http
+    let init_secrets = collect_provider_secrets(provider, [])
+    defer wipe_str_vec(mut init_secrets)
+    let init_pairs: Vec<(str, str)> = []
+    defer wipe_pairs(mut init_pairs)
+    if !provider.scopes.is_empty() {
+        init_pairs.push(("scope", std.text.join(provider.scopes, " ")))
+    }
+    let (init_status, init_body) = post_form(
+        provider.device_url,
+        provider,
+        init_pairs.view_of(),
+        options.token_timeout_ms,
+        "device endpoint",
+        init_secrets.view_of(),
+    )?
+    // Capture receipt time immediately after the device response returns so parsing and `Prompt.show` count against `expires_in`.
+    let start_ns = std.sys.Clock.now()
+    let auth = parse_device_auth_response(
+        init_status,
+        init_body,
+        init_secrets.view_of(),
+        allow_loopback_http,
+    )?
+    Prompt.show(.DeviceCode {
+        verification_uri: auth.verification_uri.clone(),
+        verification_uri_complete: auth.verification_uri_complete.clone(),
+        user_code: auth.user_code.clone(),
+        expires_in_secs: auth.expires_in_secs,
+    })
+
+    let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(auth.expires_in_secs, 1_000_000_000u64))
+    let interval_secs = auth.interval_secs
+    let backoff_secs: u64 = 0u64
+    let max_backoff = if options.max_backoff_secs > 0u64 { options.max_backoff_secs } else { 60u64 }
+
+    loop {
+        if std.tasks.scope_cancelled() { fail Error.Cancelled }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns { fail Error.Expired }
+        let wait_secs = if backoff_secs > 0u64 { backoff_secs } else { interval_secs }
+        let wait_ns = std.u64.saturating_mul(wait_secs, 1_000_000_000u64)
+        let remaining_ns = deadline_ns - now_ns
+        // Expiry can end a wait, but cannot shorten the server's minimum interval between polls.
+        if wait_ns > remaining_ns { fail Error.Expired }
+        device_sleep(wait_ns)?
+        if std.sys.Clock.now() > deadline_ns { fail Error.Expired }
+        match device_poll_once(provider, auth.device_code, options.token_timeout_ms)? {
+            .Done { token } => return token
+            .Pending => { backoff_secs = 0u64 }
+            .SlowDown => { interval_secs = std.u64.saturating_add(interval_secs, 5u64); backoff_secs = 0u64 }
+            .Backoff { timed_out } => {
+                // RFC 8628 requires a lower polling frequency after every timeout, including the first.
+                let previous = if timed_out { wait_secs } else { backoff_secs }
+                backoff_secs = next_device_backoff(previous, interval_secs, max_backoff)
+                if timed_out && backoff_secs <= wait_secs {
+                    fail Error.TimedOut { detail: "device polling reached its timeout backoff limit" }
+                }
+            }
+        }
+    }
+}

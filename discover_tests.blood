@@ -1,0 +1,131 @@
+/// Stage 1 tests for RFC 8414 and OpenID Connect discovery (criterion 15).
+namespace login
+
+test "discover reads RFC 8414 metadata at root issuer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            json_reply(200u16, "{\"issuer\":\"__ISSUER__\",\"authorization_endpoint\":\"https://auth.example.test/authorize\",\"token_endpoint\":\"https://auth.example.test/token\",\"device_authorization_endpoint\":\"https://auth.example.test/device\",\"revocation_endpoint\":\"https://auth.example.test/revoke\",\"scopes_supported\":[\"openid\",\"profile\"]}"),
+        ]) { srv =>
+            // Update the scripted reply with the real port.
+            let issuer = srv.url("")
+            srv.state.with { mut st =>
+                if st.replies[0] is .Response { status, headers, body } {
+                    st.replies[0] = .Response { status, headers: headers.clone(), body: body.replace("__ISSUER__", issuer) }
+                }
+            }
+            let doc = discover(issuer)?
+            assert doc.issuer == issuer
+            assert doc.authorize_url == "https://auth.example.test/authorize"
+            assert doc.token_url == "https://auth.example.test/token"
+            assert doc.device_url == "https://auth.example.test/device"
+            assert doc.revoke_url == "https://auth.example.test/revoke"
+            assert doc.scopes_supported == ["openid", "profile"]
+            let prov = doc.provider("my-client")
+            assert prov.client_id == "my-client" && prov.issuer == issuer && prov.token_url == doc.token_url
+            let reqs = srv.requests()
+            assert reqs.len() == 1u64
+            assert reqs[0].target == "/.well-known/oauth-authorization-server"
+        }?
+    }
+}
+
+test "discover falls back to OpenID Connect document when RFC 8414 returns 404" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            .Response { status: 404u16, headers: [], body: "not found" },
+            json_reply(200u16, "{\"issuer\":\"__ISSUER__\",\"authorization_endpoint\":\"https://oidc.example.test/auth\",\"token_endpoint\":\"https://oidc.example.test/token\"}"),
+        ]) { srv =>
+            let issuer = srv.url("")
+            srv.state.with { mut st =>
+                if st.replies[1] is .Response { status, headers, body } {
+                    st.replies[1] = .Response { status, headers: headers.clone(), body: body.replace("__ISSUER__", issuer) }
+                }
+            }
+            let doc = discover(issuer)?
+            assert doc.token_url == "https://oidc.example.test/token"
+            let reqs = srv.requests()
+            assert reqs.len() == 2u64
+            assert reqs[0].target == "/.well-known/oauth-authorization-server"
+            assert reqs[1].target == "/.well-known/openid-configuration"
+        }?
+    }
+}
+
+test "discover inserts RFC 8414 well-known before issuer path and appends OIDC after issuer path" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            .Response { status: 404u16, headers: [], body: "not found" },
+            json_reply(200u16, "{\"issuer\":\"__ISSUER__\",\"authorization_endpoint\":\"https://tenant.example.test/auth\",\"token_endpoint\":\"https://tenant.example.test/token\"}"),
+        ]) { srv =>
+            let issuer = srv.url("/tenants/acme")
+            srv.state.with { mut st =>
+                if st.replies[1] is .Response { status, headers, body } {
+                    st.replies[1] = .Response { status, headers: headers.clone(), body: body.replace("__ISSUER__", issuer) }
+                }
+            }
+            let doc = discover(issuer)?
+            assert doc.issuer == issuer
+            let reqs = srv.requests()
+            assert reqs.len() == 2u64
+            assert reqs[0].target == "/.well-known/oauth-authorization-server/tenants/acme"
+            assert reqs[1].target == "/tenants/acme/.well-known/openid-configuration"
+        }?
+    }
+}
+
+test "discover rejects mismatched issuer, missing endpoints, insecure endpoints, and redirects" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        // Mismatched issuer must fail immediately without falling back.
+        with_scripted_server([
+            json_reply(200u16, "{\"issuer\":\"https://evil.example.test\",\"authorization_endpoint\":\"https://a.test/auth\",\"token_endpoint\":\"https://a.test/token\"}"),
+        ]) { srv =>
+            let res = try discover(srv.url(""))
+            assert res is .Err(.Protocol { .. })
+            assert srv.request_count() == 1u64
+        }?
+
+        // Missing token_endpoint.
+        with_scripted_server([
+            json_reply(200u16, "{\"issuer\":\"__ISSUER__\",\"authorization_endpoint\":\"https://a.test/auth\"}"),
+        ]) { srv =>
+            let issuer = srv.url("")
+            srv.state.with { mut st =>
+                if st.replies[0] is .Response { status, headers, body } {
+                    st.replies[0] = .Response { status, headers: headers.clone(), body: body.replace("__ISSUER__", issuer) }
+                }
+            }
+            assert (try discover(issuer)) is .Err(.Protocol { .. })
+        }?
+
+        // Missing both authorization_endpoint and device_authorization_endpoint.
+        with_scripted_server([
+            json_reply(200u16, "{\"issuer\":\"__ISSUER__\",\"token_endpoint\":\"https://a.test/token\"}"),
+        ]) { srv =>
+            let issuer = srv.url("")
+            srv.state.with { mut st =>
+                if st.replies[0] is .Response { status, headers, body } {
+                    st.replies[0] = .Response { status, headers: headers.clone(), body: body.replace("__ISSUER__", issuer) }
+                }
+            }
+            assert (try discover(issuer)) is .Err(.Protocol { .. })
+        }?
+
+        // Insecure non-loopback endpoint in discovery document.
+        with_scripted_server([
+            json_reply(200u16, "{\"issuer\":\"__ISSUER__\",\"authorization_endpoint\":\"http://plain.example.test/auth\",\"token_endpoint\":\"https://a.test/token\"}"),
+        ]) { srv =>
+            let issuer = srv.url("")
+            srv.state.with { mut st =>
+                if st.replies[0] is .Response { status, headers, body } {
+                    st.replies[0] = .Response { status, headers: headers.clone(), body: body.replace("__ISSUER__", issuer) }
+                }
+            }
+            assert (try discover(issuer)) is .Err(.Protocol { .. })
+        }?
+
+        // Redirect refused.
+        with_scripted_server([redirect_reply("http://127.0.0.1:1/elsewhere")]) { srv =>
+            assert (try discover(srv.url(""))) is .Err(.Http { .. })
+        }?
+    }
+}

@@ -1,0 +1,185 @@
+/// Stage 2 tests for RFC 8628 device authorization flow with a controlled clock (criteria 6, 16).
+namespace login
+
+test "device flow handles pending, slow_down, connection failure backoff, and succeeds with controlled clock" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let replies: Vec<ScriptedReply> = [
+            // Device authorization response (default 5s interval when omitted).
+            json_reply(200u16, "{\"device_code\":\"dev-secret-code-1\",\"user_code\":\"ABCD-EFGH\",\"verification_uri\":\"https://auth.example.test/device\",\"verification_uri_complete\":\"https://auth.example.test/device?user_code=ABCD-EFGH\",\"expires_in\":300}"),
+            // Poll 1 (at +5s): authorization_pending.
+            json_reply(400u16, "{\"error\":\"authorization_pending\"}"),
+            // Poll 2 (at +10s): slow_down -> interval becomes 10s.
+            json_reply(400u16, "{\"error\":\"slow_down\"}"),
+            // Poll 3 (at +20s): connection dropped -> backs off and retries.
+            .Drop,
+            // Poll 4 (at +30s): succeeds!
+            json_reply(200u16, "{\"access_token\":\"dev-acc-secret\",\"refresh_token\":\"dev-ref-secret\",\"id_token\":\"dev-id-secret\",\"token_type\":\"Bearer\",\"expires_in\":3600}"),
+        ]
+        with_scripted_server(replies) { srv =>
+            let prov = Provider {
+                token_url: srv.url("/token"),
+                device_url: srv.url("/device"),
+                client_id: "dev-client",
+                client_secret: .Some(Secret.new("dev-client-secret")),
+                scopes: ["read"],
+            }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                let tok = device(prov)?
+                assert tok.access.reveal() == "dev-acc-secret"
+                assert tok.refresh == .Some(Secret.new("dev-ref-secret"))
+                assert tok.id == .Some(Secret.new("dev-id-secret"))
+                assert tok.scopes == ["read"]
+                // 5s + 5s + 10s (after slow_down) + 10s (backoff >= interval) = 30s virtual time!
+                assert std.sys.Clock.TestControl.reading() >= 30_000_000_000u64
+            }
+
+            let steps = std.sync.Shared.with_mutex(log, { mut l => l.steps.clone() })
+            let rendered = std.sync.Shared.with_mutex(log, { mut l => l.rendered.clone() })
+            assert steps.len() == 1u64
+            assert steps[0] is .DeviceCode { user_code: "ABCD-EFGH", verification_uri: "https://auth.example.test/device", .. }
+            // Criterion 16: no secret in prompt output.
+            assert_no_secret(rendered[0], ["dev-secret-code-1", "dev-acc-secret", "dev-ref-secret", "dev-id-secret", "dev-client-secret"])
+            assert srv.request_count() == 5u64
+        }?
+    }
+}
+
+test "device flow supports Google verification_url and HTTP 428 pending, and ends on denial and expiry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        // Google quirks: verification_url + 428 Precondition Required as pending.
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"g-dev-1\",\"user_code\":\"G-1234\",\"verification_url\":\"https://www.google.com/device\",\"expires_in\":60,\"interval\":5}"),
+            json_reply(428u16, "{\"error\":\"authorization_pending\"}"),
+            json_reply(200u16, "{\"access_token\":\"google-acc\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "g-cli" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let tok = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                device(prov)?
+            }
+            assert tok.access.reveal() == "google-acc"
+            let steps = std.sync.Shared.with_mutex(log, { mut l => l.steps.clone() })
+            assert steps[0] is .DeviceCode { verification_uri: "https://www.google.com/device", user_code: "G-1234", .. }
+        }?
+
+        // access_denied -> Error.Denied.
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"d-deny\",\"user_code\":\"DENY-1\",\"verification_uri\":\"https://auth.example.test/device\",\"expires_in\":60,\"interval\":5}"),
+            json_reply(400u16, "{\"error\":\"access_denied\",\"error_description\":\"user refused\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "cli" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let res = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                try device(prov)
+            }
+            assert res is .Err(.Denied { code: "access_denied", .. })
+        }?
+
+        // expired_token -> Error.Expired.
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"d-exp\",\"user_code\":\"EXP-1\",\"verification_uri\":\"https://auth.example.test/device\",\"expires_in\":60,\"interval\":5}"),
+            json_reply(400u16, "{\"error\":\"expired_token\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "cli" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let res = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                try device(prov)
+            }
+            assert res == .Err(.Expired)
+            assert srv.request_count() == 2u64
+        }?
+
+        // Reaching expires_in deadline -> Error.Expired without polling forever.
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"d-lim\",\"user_code\":\"LIM-1\",\"verification_uri\":\"https://auth.example.test/device\",\"expires_in\":10,\"interval\":5}"),
+            json_reply(400u16, "{\"error\":\"authorization_pending\"}"),
+            json_reply(400u16, "{\"error\":\"authorization_pending\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "cli" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let res = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                try device(prov)
+            }
+            assert res == .Err(.Expired)
+            assert srv.request_count() == 3u64
+        }?
+    }
+}
+
+test "device poll stops on explicit 428 errors and protects confidential token parameters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"dev-one\",\"user_code\":\"D-1\",\"verification_uri\":\"https://id.example/approve\",\"expires_in\":60}"),
+            json_reply(428u16, "{\"error\":\"invalid_client\",\"error_description\":\"bad assertion/123 and assertion%2F123\"}"),
+            json_reply(200u16, "{\"access_token\":\"unexpected\"}"),
+        ]) { srv =>
+            let prov = Provider {
+                token_url: srv.url("/token"),
+                device_url: srv.url("/device"),
+                client_id: "cli",
+                secret_token_params: [("client_assertion", Secret.new("assertion/123"))],
+            }
+            let res = provide { std.sys.Clock.Test, SlowTestClockPrompt(0i64) } {
+                std.sys.Clock.Test.reset()
+                try device(prov)
+            }
+            assert res is .Err(.OAuth { code: "invalid_client", status: 428u16, description }) && description == "bad <secret> and <secret>"
+            let reqs = srv.requests()
+            assert reqs.len() == 2u64
+            assert reqs[0].form_param("client_assertion") is .None
+            assert reqs[1].form_param("client_assertion") == .Some("assertion/123")
+        }?
+    }
+}
+
+test "device poll doubles the first connection timeout and never shortens slow_down at expiry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for timeout in [true, false] {
+            provide { http.Client.Stub(http.ClientStubConfig {}) } {
+                let prov = Provider { token_url: "https://id.example/token", device_url: "https://id.example/device", client_id: "cli" }
+                http.ClientStubCtrl.on_post("/device", 200u16, "{\"device_code\":\"dev-one\",\"user_code\":\"D-1\",\"verification_uri\":\"https://id.example/approve\",\"expires_in\":14,\"interval\":5}")
+                if timeout {
+                    http.ClientStubCtrl.on_error(.Post, .Exact { path: "/token" }, .Timeout { phase: .Connect })
+                } else {
+                    http.ClientStubCtrl.on_post("/token", 400u16, "{\"error\":\"slow_down\"}")
+                }
+                let res = provide { std.sys.Clock.Test, SlowTestClockPrompt(0i64) } {
+                    std.sys.Clock.Test.reset()
+                    try device(prov)
+                }
+                assert res == .Err(.Expired)
+                assert http.ClientStubCtrl.request_count() == 2u64
+            }
+        }
+    }
+}
+
+test "device poll stops on other OAuth errors and when timeout backoff cannot increase" {
+    let explicit = ClassifiedError {
+        raw_code: "temporarily_unavailable",
+        error: .OAuth { code: "temporarily_unavailable", description: "", status: 503u16 },
+    }
+    assert (try classify_device_poll_error(503u16, move explicit)) is .Err(.OAuth { code: "temporarily_unavailable", .. })
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}) } {
+        let prov = Provider { token_url: "https://id.example/token", device_url: "https://id.example/device", client_id: "cli" }
+        http.ClientStubCtrl.on_post("/device", 200u16, "{\"device_code\":\"dev-one\",\"user_code\":\"D-1\",\"verification_uri\":\"https://id.example/approve\",\"expires_in\":60}")
+        http.ClientStubCtrl.on_error(.Post, .Exact { path: "/token" }, .Timeout { phase: .Connect })
+        let res = provide { std.sys.Clock.Test, SlowTestClockPrompt(0i64) } {
+            std.sys.Clock.Test.reset()
+            try device(prov, DeviceOptions { max_backoff_secs: 10u64 })
+        }
+        assert res is .Err(.TimedOut { .. })
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}

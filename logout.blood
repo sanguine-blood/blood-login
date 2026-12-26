@@ -1,0 +1,168 @@
+/// OAuth 2.0 token revocation (RFC 7009) and local logout.
+namespace login
+
+priv fn revocation_target_secret(tok: Token) -> (Secret, str) {
+    match tok.refresh {
+        .Some(rt) if !rt.is_empty() => (rt.clone(), "refresh_token")
+        _ => (tok.access.clone(), "access_token")
+    }
+}
+
+/// Sends an RFC 7009 revocation request for `tok`'s refresh token (or access token when absent) if `provider.revoke_url` is set.
+priv fn revoke_token_request(
+    provider: Provider,
+    tok: Token,
+    timeout_ms: u64,
+) -> Option<Error> needs { http.Client } {
+    if provider.revoke_url.is_empty() {
+        return .None
+    }
+    let (target_secret, hint) = revocation_target_secret(tok)
+    let secret_str = target_secret.reveal()
+    defer std.text.zeroize(mut secret_str)
+    let acc_str = tok.access.reveal()
+    defer std.text.zeroize(mut acc_str)
+    let secrets = collect_provider_secrets(provider, [secret_str.clone(), acc_str.clone()])
+    defer wipe_str_vec(mut secrets)
+    let pairs: Vec<(str, str)> = [
+        ("token", secret_str.clone()),
+        ("token_type_hint", hint),
+    ]
+    defer wipe_pairs(mut pairs)
+    match try post_form(provider.revoke_url, provider, pairs.view_of(), timeout_ms, "revocation endpoint", secrets.view_of()) {
+        .Ok((status, _body)) => {
+            if status >= 200u16 && status < 300u16 {
+                .None
+            } else {
+                .Some(Error.Http { detail: "revocation endpoint returned HTTP $status" })
+            }
+        }
+        .Err(err) => .Some(err)
+    }
+}
+
+/// Atomically removes `account` from the store and returns the token that was actually removed (if any).
+priv fn remove_local_capturing(account: str) -> Option<Token> needs { Store } fails { Error } {
+    let removed: Option<Token> = .None
+    let _ = Store.update(account, { cur =>
+        removed = cur.clone()
+        if cur is .Some(_) { .Remove } else { .Keep }
+    })?
+    removed
+}
+
+/// Runs `remove_local_capturing(account)` inside a 500 ms bounded cancellation-shielded scope (`defer` masks parent cancellation so the inner `scope` runs uncancelled) so a wedged external store lock cannot hang forever.
+priv fn remove_local_shielded(account: str) -> Option<Token> needs { Store, std.tasks.Tasks } fails { Error } {
+    let remove_res: Result<Option<Token>, Error> = .Ok(.None)
+    {
+        defer {
+            scope {
+                remove_res = try {
+                    with_timeout(std.time.millis(500)) {
+                        try remove_local_capturing(account)
+                    }
+                } catch {
+                    std.tasks.Timeout {} => .Err(Error.TimedOut { detail: "timed out waiting for store lock" })
+                }
+            }
+        }
+    }
+    remove_res?
+}
+
+priv const SHIELDED_REVOKE_CAP_MS: u64 = 500u64
+
+/// Best-effort revokes `tok` inside a cancellation-shielded scope bounded at `min(timeout_ms, 500 ms)` (or 500 ms when `timeout_ms == 0`) so an unreachable revocation endpoint cannot hang a caller or cancelled logout.
+priv fn revoke_token_shielded_bounded(
+    provider: Provider,
+    tok: Token,
+    timeout_ms: u64,
+) needs { http.Client, std.tasks.Tasks } {
+    if provider.revoke_url.is_empty() { return }
+    let cap_ms = if timeout_ms > 0u64 { std.num.min<u64>(timeout_ms, SHIELDED_REVOKE_CAP_MS) } else { SHIELDED_REVOKE_CAP_MS }
+    {
+        defer {
+            scope {
+                let _ = revoke_token_request(provider, tok, cap_ms)
+            }
+        }
+    }
+}
+
+/// Best-effort revokes a concurrently rotated token captured during cancelled local removal, bounded at `min(timeout_ms, 500 ms)` inside a shielded scope so an already-cancelled caller cannot hang.
+priv fn revoke_rotated_shielded(
+    provider: Provider,
+    orig_tok: Token,
+    removed: Option<Token>,
+    timeout_ms: u64,
+) needs { http.Client, std.tasks.Tasks } {
+    let .Some(rem_tok) = removed else { return }
+    if provider.revoke_url.is_empty() { return }
+    let (orig_sec, _) = revocation_target_secret(orig_tok)
+    let (rem_sec, _) = revocation_target_secret(rem_tok)
+    if rem_sec == orig_sec { return }
+    revoke_token_shielded_bounded(provider, rem_tok, timeout_ms)
+}
+
+/// Revokes the stored refresh token (or access token when there is no refresh token) if `provider.revoke_url` is set, then removes the local record.
+/// Local removal still runs on revocation failure or cancellation (bounded at 500 ms when cancelled so a wedged external store lock cannot hang forever), reporting `Error.Cancelled` when cancelled, `Error.RevokeFailed` on revocation failure, or the store/timeout error if local removal fails.
+pub fn logout(
+    provider: Provider,
+    account: str,
+    timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS,
+) needs { Store, http.Client, std.tasks.Tasks } fails { Error } {
+    if !provider.revoke_url.is_empty() {
+        validate_revoke_url(provider.revoke_url)?
+        if provider.client_id.is_empty() {
+            fail Error.InvalidConfig { detail: "client_id must not be empty" }
+        }
+    }
+    let tok = match try Store.load(account) {
+        .Ok(.Some(t)) => move t
+        .Ok(.None) => return
+        .Err(.Cancelled) => {
+            let removed = remove_local_shielded(account)?
+            if removed is .Some(rem_tok) {
+                revoke_token_shielded_bounded(provider, rem_tok, timeout_ms)
+            }
+            fail Error.Cancelled
+        }
+        .Err(e) => fail e
+    }
+    let revoke_err = revoke_token_request(provider, tok, timeout_ms)
+
+    // Always remove the local record even if revocation failed or cancellation arrives before or during removal.
+    let cancelled = revoke_err is .Some(.Cancelled) || std.tasks.scope_cancelled()
+    if cancelled {
+        let removed = remove_local_shielded(account)?
+        revoke_rotated_shielded(provider, tok, removed, timeout_ms)
+        fail Error.Cancelled
+    }
+    let removed = match try remove_local_capturing(account) {
+        .Ok(r) => r
+        .Err(.Cancelled) => {
+            let rem = remove_local_shielded(account)?
+            revoke_rotated_shielded(provider, tok, rem, timeout_ms)
+            fail Error.Cancelled
+        }
+        .Err(e) => fail e
+    }
+    // If a concurrent refresh rotated the token before our removal ran, revoke the newly removed token's secret as well so it does not stay live at the server.
+    if removed is .Some(rem_tok) && !provider.revoke_url.is_empty() {
+        let (orig_sec, _) = revocation_target_secret(tok)
+        let (rem_sec, _) = revocation_target_secret(rem_tok)
+        if rem_sec != orig_sec {
+            if revoke_token_request(provider, rem_tok, timeout_ms) is .Some(extra_err) {
+                if extra_err is .Cancelled {
+                    fail Error.Cancelled
+                }
+                if revoke_err is .None {
+                    revoke_err = .Some(extra_err)
+                }
+            }
+        }
+    }
+    if revoke_err is .Some(err) {
+        fail Error.RevokeFailed { detail: std.text.show(err) }
+    }
+}

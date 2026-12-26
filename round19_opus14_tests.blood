@@ -1,0 +1,19 @@
+/// Regression tests for Opus Round 14 review finding.
+namespace login
+
+test "Attempt.start succeeds deterministically when short secret_token_params values appear in boilerplate or random state" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let prov = Provider {
+            authorize_url: "https://idp.example/auth",
+            token_url: "https://idp.example/token",
+            client_id: "app",
+            redirect: Redirect { host: .Ip, ports: [], path: "/cb" },
+            secret_token_params: [("v", Secret.new("1")), ("m", Secret.new("code")), ("k", Secret.new("S256")), ("x", Secret.new("2"))],
+        }
+        for _ in 0u64..10u64 {
+            let a = Attempt.start(prov)?
+            assert a.url().starts_with("https://idp.example/auth?")
+            Attempt.close(move a)
+        }
+    }
+}

@@ -1,0 +1,227 @@
+/// In-memory `Store` layer and reusable single-flight refresh coordination wrapper for custom `StoreBackend` layers.
+namespace login
+
+/// Wraps any custom `StoreBackend` layer with in-process single-flight refresh coalescing, failure sharing, token validation, and rejected-refresh-token tracking, forwarding optional `check_writable`/`lock_refresh`/`unlock_refresh` hooks to the backend.
+pub layer CoordinatedStore(): Store needs { StoreBackend } {
+    let coord_hub: std.sync.Mutex<RefreshHub> = std.sync.Mutex.new(RefreshHub {})
+    defer close_refresh_hub(move coord_hub)
+
+    fn load(account: str) -> Option<Token> fails { Error } {
+        StoreBackend.load(account)?
+    }
+
+    fn save(account: str, token: Token) fails { Error } {
+        let stored = validate_storable_token(token, "<store>")?
+        let before_gen = hub_dead_gen(coord_hub)
+        StoreBackend.save(account, stored)?
+        hub_clear_dead_up_to(coord_hub, account, before_gen)
+    }
+
+    fn remove(account: str) -> bool fails { Error } {
+        let before_gen = hub_dead_gen(coord_hub)
+        let removed = StoreBackend.remove(account)?
+        hub_clear_dead_up_to(coord_hub, account, before_gen)
+        removed
+    }
+
+    fn list() -> Vec<AccountInfo> fails { Error } {
+        StoreBackend.list()?
+    }
+
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        let before_gen = hub_dead_gen(coord_hub)
+        let modified = false
+        let invalid: Option<Error> = .None
+        let res = StoreBackend.update(account, { cur =>
+            modified = false
+            invalid = .None
+            match change(cur) {
+                .Keep => .Keep
+                .Save { token } => match try validate_storable_token(token, "<store>") {
+                    .Ok(stored) => {
+                        modified = true
+                        .Save { token: stored }
+                    }
+                    .Err(e) => {
+                        invalid = .Some(e)
+                        .Keep
+                    }
+                }
+                .Remove => {
+                    modified = true
+                    .Remove
+                }
+            }
+        })?
+        if invalid is .Some(e) {
+            fail e
+        }
+        if modified { hub_clear_dead_up_to(coord_hub, account, before_gen) }
+        res
+    }
+
+    fn check_writable() fails { Error } { StoreBackend.check_writable()? }
+    fn lock_refresh(account: str) -> u64 fails { Error } { StoreBackend.lock_refresh(account)? }
+    fn unlock_refresh(handle: u64) { StoreBackend.unlock_refresh(handle) }
+    fn refresh_join(account: str, move sink: std.sync.Sink<FlightResult>) -> u64 {
+        hub_join(coord_hub, account, move sink)
+    }
+    fn refresh_finish(flight_id: u64, outcome: FlightResult) {
+        hub_finish(coord_hub, flight_id, outcome)
+    }
+    fn is_refresh_dead(account: str, rt: Secret, tok_fp: str) -> Option<str> {
+        hub_dead_reason(coord_hub, account, rt, tok_fp)
+    }
+    fn mark_refresh_dead(account: str, rt: Secret, tok_fp: str, reason: str) {
+        let _ = hub_mark_dead(coord_hub, account, rt, tok_fp, reason)
+    }
+    fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
+        let expected_fp = token_commit_fingerprint(expected)
+        let marked_gen: u64 = 0u64
+        StoreBackend.update(account, { cur =>
+            if marked_gen > 0u64 {
+                hub_clear_dead_exact(coord_hub, account, marked_gen)
+                marked_gen = 0u64
+            }
+            if cur is .Some(latest) && latest == expected && !reason.is_empty() {
+                marked_gen = hub_mark_dead(coord_hub, account, rt, expected_fp, reason)
+            }
+            .Keep
+        })?
+    }
+    fn refresh_epoch(_account: str) -> Option<u64> { .Some(0u64) }
+    fn record_refresh_commit(_account: str, _replaced_hash: str, _new_hash: str) fails { Error } { () }
+    fn read_refresh_commit(_account: str) -> RefreshCommit fails { Error } { RefreshCommit {} }
+}
+
+priv struct MemStoreState {
+    priv entries: Vec<(str, Token)> = []
+}
+
+priv fn close_mem_store(move state: std.sync.Mutex<MemStoreState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// Shareable in-memory `Store` with built-in single-flight refresh coordination, suitable for ephemeral processes and tests.
+pub layer MemoryStore(): Store {
+    let state: std.sync.Mutex<MemStoreState> = std.sync.Mutex.new(MemStoreState {})
+    let hub: std.sync.Mutex<RefreshHub> = std.sync.Mutex.new(RefreshHub {})
+    defer close_mem_store(move state)
+    defer close_refresh_hub(move hub)
+
+    fn load(account: str) -> Option<Token> fails { Error } {
+        state.with { mut st =>
+            match st.entries.find_index({ e => e.0 == account }) {
+                .Some(i) => .Some(st.entries[i].1.clone())
+                .None => .None
+            }
+        }
+    }
+
+    fn save(account: str, token: Token) fails { Error } {
+        let stored = validate_storable_token(token, "<memory>")?
+        state.with { mut st =>
+            match st.entries.find_index({ e => e.0 == account }) {
+                .Some(i) => st.entries[i].1 = stored.clone()
+                .None => st.entries.push((account.clone(), stored.clone()))
+            }
+            hub_clear_dead(hub, account)
+        }
+    }
+
+    fn remove(account: str) -> bool fails { Error } {
+        state.with { mut st =>
+            let removed = match st.entries.find_index({ e => e.0 == account }) {
+                .Some(i) => st.entries.try_remove(i) is .Some(_)
+                .None => false
+            }
+            hub_clear_dead(hub, account)
+            removed
+        }
+    }
+
+    fn list() -> Vec<AccountInfo> fails { Error } {
+        state.with { mut st =>
+            let out: Vec<AccountInfo> = []
+            for e in st.entries {
+                out.push(account_info_from_token(e.0, e.1))
+            }
+            out
+        }
+    }
+
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        let changed = false
+        let invalid: Option<Error> = .None
+        let out: Option<Token> = state.with { mut st =>
+            changed = false
+            invalid = .None
+            let idx_opt = st.entries.find_index({ e => e.0 == account })
+            let cur: Option<Token> = match idx_opt {
+                .Some(i) => .Some(st.entries[i].1.clone())
+                .None => .None
+            }
+            let res: Option<Token> = match change(cur.clone()) {
+                .Keep => cur
+                .Save { token } => match try validate_storable_token(token, "<memory>") {
+                    .Ok(stored) => {
+                        changed = true
+                        match idx_opt {
+                            .Some(i) => st.entries[i].1 = stored.clone()
+                            .None => st.entries.push((account.clone(), stored.clone()))
+                        }
+                        .Some(stored)
+                    }
+                    .Err(e) => {
+                        invalid = .Some(e)
+                        cur
+                    }
+                }
+                .Remove => {
+                    changed = true
+                    if idx_opt is .Some(i) {
+                        let _ = st.entries.try_remove(i)
+                    }
+                    .None
+                }
+            }
+            if changed { hub_clear_dead(hub, account) }
+            res
+        }
+        if invalid is .Some(e) {
+            fail e
+        }
+        out
+    }
+
+    fn check_writable() fails { Error } { () }
+    fn lock_refresh(_account: str) -> u64 fails { Error } { 0u64 }
+    fn unlock_refresh(_handle: u64) { () }
+    fn refresh_join(account: str, move sink: std.sync.Sink<FlightResult>) -> u64 {
+        hub_join(hub, account, move sink)
+    }
+    fn refresh_finish(flight_id: u64, outcome: FlightResult) {
+        hub_finish(hub, flight_id, outcome)
+    }
+    fn is_refresh_dead(account: str, rt: Secret, tok_fp: str) -> Option<str> {
+        hub_dead_reason(hub, account, rt, tok_fp)
+    }
+    fn mark_refresh_dead(account: str, rt: Secret, tok_fp: str, reason: str) {
+        let _ = hub_mark_dead(hub, account, rt, tok_fp, reason)
+    }
+    fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
+        state.with { mut st =>
+            let cur: Option<Token> = match st.entries.find_index({ e => e.0 == account }) {
+                .Some(i) => .Some(st.entries[i].1.clone())
+                .None => .None
+            }
+            if cur is .Some(latest) && latest == expected && !reason.is_empty() {
+                let _ = hub_mark_dead(hub, account, rt, token_commit_fingerprint(expected), reason)
+            }
+            cur
+        }
+    }
+    fn refresh_epoch(_account: str) -> Option<u64> { .Some(0u64) }
+    fn record_refresh_commit(_account: str, _replaced_hash: str, _new_hash: str) fails { Error } { () }
+    fn read_refresh_commit(_account: str) -> RefreshCommit fails { Error } { RefreshCommit {} }
+}

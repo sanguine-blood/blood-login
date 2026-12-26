@@ -1,0 +1,117 @@
+/// Regression tests for Kimi 3.1-Pro Round 17 review findings.
+namespace login
+
+test "Store.list redacts control-only and bidi-only token secrets from account names" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tab_tok = Token { access: Secret.new("acc-tab"), refresh: .Some(Secret.new("\t")) }
+        let bidi_tok = Token { access: Secret.new("acc-bidi"), refresh: .Some(Secret.new("\u{200F}")) }
+
+        provide { MemoryStore() } {
+            Store.save("work\tprofile", tab_tok)?
+            Store.save("rtl\u{200F}acct", bidi_tok)?
+            let items = Store.list()?
+            assert items.len() == 2u64
+            assert !items[0].name.contains("\t")
+            assert !items[1].name.contains("\u{200F}")
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-ctrlsec-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+        provide { FileStore(sp) } {
+            Store.save("work\tprofile", tab_tok)?
+            Store.save("rtl\u{200F}acct", bidi_tok)?
+            let items = Store.list()?
+            assert items.len() == 2u64
+            assert !items[0].name.contains("\t")
+            assert !items[1].name.contains("\u{200F}")
+        }
+    }
+}
+
+test "Attempt.start rejects percent-encoded client_id, scopes, and redirect path matching a provider secret" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cases: Vec<Provider> = [
+            Provider {
+                authorize_url: "https://idp.example/auth",
+                token_url: "https://idp.example/token",
+                client_id: "cid+1/2",
+                secret_token_params: [("assertion", Secret.new("cid%2B1%2F2"))],
+            },
+            Provider {
+                authorize_url: "https://idp.example/auth",
+                token_url: "https://idp.example/token",
+                client_id: "app",
+                scopes: ["scope_a", "scope_b"],
+                secret_token_params: [("assertion", Secret.new("scope_a%20scope_b"))],
+            },
+            Provider {
+                authorize_url: "https://idp.example/auth",
+                token_url: "https://idp.example/token",
+                client_id: "app",
+                redirect: Redirect { host: .Ip, ports: [], path: "/callback" },
+                secret_token_params: [("assertion", Secret.new("%2Fcallback"))],
+            },
+        ]
+        let rejected_count: u64 = 0u64
+        for prov in cases {
+            let rej = match try Attempt.start(prov) {
+                .Ok(a) => { Attempt.close(move a); false }
+                .Err(.InvalidConfig { .. }) => true
+                .Err(_) => false
+            }
+            if rej { rejected_count += 1u64 }
+        }
+        assert rejected_count == 3u64
+    }
+}
+
+test "listener HTML rendering prevents HTML escaping from reintroducing a secret in app_name or error code" {
+    let expect = CallbackExpect {
+        host: .Ip,
+        port: 8080u16,
+        path: "/cb",
+        state: "st-1",
+        issuer: "",
+        require_iss: false,
+        app_name: "foo&bar",
+        secrets: ["foo&amp;bar"],
+    }
+    let ok_dec = evaluate_callback_request("GET /cb?state=st-1&code=c1 HTTP/1.1\r\nHost: 127.0.0.1:8080", false, expect)
+    assert ok_dec.outcome is .Some(.Ok(_))
+    assert !ok_dec.response.contains("foo&amp;bar")
+    assert ok_dec.response.contains("&lt;secret&gt;")
+
+    let expect_err = CallbackExpect {
+        host: .Ip,
+        port: 8080u16,
+        path: "/cb",
+        state: "st-1",
+        issuer: "",
+        require_iss: false,
+        app_name: "SafeApp",
+        secrets: ["err&amp;sec"],
+    }
+    let err_dec = evaluate_callback_request("GET /cb?state=st-1&error=err%26sec HTTP/1.1\r\nHost: 127.0.0.1:8080", false, expect_err)
+    assert err_dec.outcome is .Some(.Err(.OAuth { .. }))
+    assert !err_dec.response.contains("err&amp;sec")
+}
+
+test "read_refresh_commit_file rejects trailing garbage or extra blank lines in state file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-sttrail-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+        let state_path = "${sp}.refresh-${account_lock_suffix("a")}.state"
+        let h64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+        std.sys.Fs.write(state_path, std.bytes.of_str("1\n${h64}\n${h64}\ngarbage\n"))?
+        assert (try read_refresh_commit_file(sp, "a")) is .Err(.Store { .. })
+
+        std.sys.Fs.write(state_path, std.bytes.of_str("1\n${h64}\n${h64}\n\n"))?
+        assert (try read_refresh_commit_file(sp, "a")) is .Err(.Store { .. })
+
+        std.sys.Fs.write(state_path, std.bytes.of_str("1\n${h64}\n${h64}\n"))?
+        assert (try read_refresh_commit_file(sp, "a")) is .Ok(c) && c.gen == 1u64
+    }
+}

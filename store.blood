@@ -1,0 +1,562 @@
+/// Shareable token store service and file-backed implementation.
+namespace login
+
+/// Public backend contract for custom token store layers, wrapped by `CoordinatedStore()` to provide `Store`.
+/// Persistent backends shared across processes may also override `check_writable`, `lock_refresh`, and `unlock_refresh`.
+pub shareable service StoreBackend {
+    /// Loads the stored token for `account`, or `.None` if absent.
+    // bandage-ignore-next-line code-duplication -- StoreBackend intentionally mirrors Store's 5 public operations so custom backends must wrap with CoordinatedStore
+    fn load(account: str) -> Option<Token> fails { Error };
+    /// Stores `token` under `account`. `token.id` is never written.
+    fn save(account: str, token: Token) fails { Error };
+    /// Removes `account` from the store, returning `true` if a record existed.
+    fn remove(account: str) -> bool fails { Error };
+    /// Lists all stored accounts without exposing secrets.
+    fn list() -> Vec<AccountInfo> fails { Error };
+    /// Atomically reads the current record for `account`, runs `change`, applies its decision, and returns the record now stored.
+    /// `change` runs under the store lock and must not call `Store` or `StoreBackend` methods; custom backends that retry transactions must run `change` cleanly per attempt.
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error };
+    /// Optional pre-refresh writability check run before spending a refresh token.
+    fn check_writable() fails { Error } { () }
+    /// Optional per-account cross-process refresh lock acquired without holding the store lock. Returns an opaque handle to pass to `unlock_refresh`.
+    fn lock_refresh(_account: str) -> u64 fails { Error } { 0u64 }
+    /// Releases a lock acquired via `lock_refresh`.
+    fn unlock_refresh(_handle: u64) { () }
+}
+
+/// Shareable coordinated token store. Programs provide `FileStore(path)`, `MemoryStore()`, or a custom `StoreBackend` layer wrapped with `CoordinatedStore()`.
+/// Lock-ordering invariant across store implementations: acquire per-account refresh lock (`<target>.refresh-<hash>.lock`) before `<target>.lock` before the `RefreshHub` mutex, and never hold `<target>.lock` during network I/O.
+pub shareable service Store {
+    /// Loads the stored token for `account`, or `.None` if absent.
+    fn load(account: str) -> Option<Token> fails { Error };
+    /// Stores `token` under `account`. `token.id` is never written.
+    fn save(account: str, token: Token) fails { Error };
+    /// Removes `account` from the store, returning `true` if a record existed.
+    fn remove(account: str) -> bool fails { Error };
+    /// Lists all stored accounts without exposing secrets.
+    fn list() -> Vec<AccountInfo> fails { Error };
+    /// Atomically reads the current record for `account`, runs `change`, applies its decision, and returns the record now stored.
+    /// `change` runs under the store lock and must not call `Store` or `StoreBackend` methods; custom backends that retry transactions must run `change` cleanly per attempt.
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error };
+    /// Checks that the store can be written before spending a refresh token.
+    priv fn check_writable() fails { Error };
+    /// Acquires a per-account refresh lock without holding the store lock. Returns an opaque handle to pass to `unlock_refresh`.
+    priv fn lock_refresh(account: str) -> u64 fails { Error };
+    /// Releases a lock acquired via `lock_refresh`.
+    priv fn unlock_refresh(handle: u64);
+    /// Registers a caller in the in-process single-flight refresh table for `account`.
+    /// Returns `> 0` if the caller is the leader, or `0` if queued as a follower on `sink`.
+    priv fn refresh_join(account: str, move sink: std.sync.Sink<FlightResult>) -> u64;
+    /// Completes an in-process single-flight refresh and delivers `outcome` to all waiting followers.
+    priv fn refresh_finish(flight_id: u64, outcome: FlightResult);
+    /// Returns the original refusal reason if `(rt, tok_fp)` was previously rejected for `account` with a `login_needed` error.
+    priv fn is_refresh_dead(account: str, rt: Secret, tok_fp: str) -> Option<str>;
+    /// Marks `(rt, tok_fp)` as rejected for `account` with `reason` so it is never sent again while that record remains stored.
+    priv fn mark_refresh_dead(account: str, rt: Secret, tok_fp: str, reason: str);
+    /// Atomically checks whether `account` still holds `expected`; if unchanged, marks `rt` dead with `reason` (when non-empty) under the store lock and returns `.Some(expected)`. Otherwise returns the current record (or `.None` if removed) without marking dead.
+    priv fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error };
+    /// Returns `.Some(gen)` for the monotonic cross-process refresh commit generation of `account`, or `.None` if the state file could not be read.
+    priv fn refresh_epoch(account: str) -> Option<u64>;
+    /// Records a committed refresh for `account` while holding its cross-process refresh lock.
+    priv fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) fails { Error };
+    /// Reads and validates the latest cross-process committed refresh marker for `account`.
+    priv fn read_refresh_commit(account: str) -> RefreshCommit fails { Error };
+}
+
+priv struct RefreshLockTable {
+    priv next_id: u64 = 1u64
+    priv open: Vec<(u64, i32)> = []
+}
+
+priv fn close_refresh_locks(move tbl: std.sync.Mutex<RefreshLockTable>) needs { std.sys.Fs } {
+    let inner = std.sync.Mutex.into_inner(move tbl)
+    for entry in inner.open {
+        let fd = std.os.from_raw(entry.1)
+        std.sys.Fs.lock(fd, .Unlock) ?? ()
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Creates missing parent directories of `target_path` with mode `0700`.
+priv fn ensure_parent_dir_0700(target_path: str, display_path: str) needs { std.sys.Fs } fails { Error } {
+    let parent = (try std.path.parent(target_path)).ok() ?? ""
+    if parent.is_empty() || parent == "/" || parent == "." {
+        return
+    }
+    create_dir_chain_0700(parent, display_path)?
+}
+
+priv fn create_dir_chain_0700(dir: str, display_path: str) needs { std.sys.Fs } fails { Error } {
+    if dir.is_empty() || dir == "/" || dir == "." { return }
+    match try std.sys.Fs.lstat(dir) {
+        .Ok(st) => {
+            if st.kind == .Dir || st.kind == .Symlink { return }
+            fail Error.Store { path: display_path.clone(), detail: "parent path is not a directory" }
+        }
+        .Err(e) if e.kind is .NotFound => ()
+        .Err(e) => fail Error.Store { path: display_path.clone(), detail: "cannot access parent directory: ${io_kind_detail(e)}" }
+    }
+    let up = (try std.path.parent(dir)).ok() ?? ""
+    if !up.is_empty() && up != dir && up != "/" && up != "." {
+        create_dir_chain_0700(up, display_path)?
+    }
+    match try std.sys.Fs.create_dir_mode(dir, 0o700u32) {
+        .Ok(_) => ()
+        .Err(e) if e.kind is .Exists => ()
+        .Err(e) => fail Error.Store { path: display_path.clone(), detail: "failed to create store directory: ${io_kind_detail(e)}" }
+    }
+}
+
+/// Acquires an exclusive advisory lock on `lock_path`, rejecting non-regular files, yielding between attempts, and ending on scope cancellation.
+priv fn acquire_lock(lock_path: str, display_path: str) -> std.os.Fd needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600u32) {
+        .Ok(f) => move f
+        .Err(e) => fail Error.Store { path: display_path.clone(), detail: "store is not writable (lock file: ${io_kind_detail(e)})" }
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    match try std.sys.Fs.stat_fd(fd) {
+        .Ok(st) if st.kind == .File => ()
+        .Ok(_) => fail Error.Store { path: display_path.clone(), detail: "lock path is not a regular file" }
+        .Err(e) => fail Error.Store { path: display_path.clone(), detail: "failed to inspect lock file: ${io_kind_detail(e)}" }
+    }
+    let delay_ms: i64 = 2i64
+    loop {
+        if std.tasks.scope_cancelled() {
+            fail Error.Cancelled
+        }
+        match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+            .Ok(_) => return move fd
+            .Err(e) if e.kind is .WouldBlock => {
+                if (try std.tasks.sleep(std.time.millis(delay_ms))) is .Err(_) {
+                    fail Error.Cancelled
+                }
+                if delay_ms < 20i64 {
+                    delay_ms = std.num.min<i64>(20i64, delay_ms * 2i64)
+                }
+            }
+            .Err(e) => fail Error.Store { path: display_path.clone(), detail: "failed to acquire file lock: ${io_kind_detail(e)}" }
+        }
+    }
+}
+
+priv fn unlock_and_close(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.lock(fd, .Unlock) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv struct AccountEntry {
+    priv name: str
+    priv token: Token
+    priv extras: Vec<(str, std.json.Value)> = []
+}
+
+priv struct StoreDoc {
+    priv top_extras: Vec<(str, std.json.Value)> = []
+    priv accounts: Vec<AccountEntry> = []
+}
+
+priv fn ensure_unique_json_keys(keys: [str], display_path: str, detail: str) fails { Error } {
+    let seen: Set<str> = Set.new()
+    for k in keys {
+        if !seen.insert(k.clone()) {
+            fail Error.Store { path: display_path.clone(), detail: detail.clone() }
+        }
+    }
+}
+
+priv fn decode_account_entry(name: str, val: std.json.Value, display_path: str) -> AccountEntry fails { Error } {
+    let .Object { keys, values } = val else {
+        fail Error.Store { path: display_path.clone(), detail: "account entry must be a JSON object" }
+    }
+    let ks = keys.view_of()
+    let vs = values.view_of()
+    ensure_unique_json_keys(ks, display_path, "account entry contains duplicate JSON key")?
+    let access = match json_obj_str(ks, vs, "access_token") {
+        .Some(a) if !a.is_empty() => a
+        _ => fail Error.Store { path: display_path.clone(), detail: "account entry missing access_token" }
+    }
+    let refresh: Option<Secret> = match json_obj_get(ks, vs, "refresh_token") {
+        .None => .None
+        .Some(.Str { value }) => if value.is_empty() { .None } else { .Some(Secret.new(value)) }
+        _ => fail Error.Store { path: display_path.clone(), detail: "refresh_token must be a string" }
+    }
+    let kind = match json_obj_get(ks, vs, "token_type") {
+        .None => "Bearer"
+        .Some(.Str { value }) if std.text.eq_ignore_ascii_case(value, "bearer") => "Bearer"
+        .Some(.Str { .. }) => fail Error.Store { path: display_path.clone(), detail: "unsupported token_type in token store" }
+        _ => fail Error.Store { path: display_path.clone(), detail: "token_type must be a string" }
+    }
+    let scopes: Vec<str> = []
+    match json_obj_get(ks, vs, "scope") {
+        .None => ()
+        .Some(.Str { value }) => {
+            for part in value.split(" ") {
+                if !part.is_empty() { scopes.push(part.clone()) }
+            }
+        }
+        _ => fail Error.Store { path: display_path.clone(), detail: "scope must be a string" }
+    }
+    let expires: Option<std.time.Timestamp> = match json_obj_get(ks, vs, "expires_at") {
+        .None => .None
+        .Some(.Str { value }) if value.is_empty() => .None
+        .Some(.Str { value }) => match try std.time.parse_rfc3339(value) {
+            .Ok(ts) => .Some(ts)
+            .Err(_) => fail Error.Store { path: display_path.clone(), detail: "invalid expires_at timestamp" }
+        }
+        _ => fail Error.Store { path: display_path.clone(), detail: "expires_at must be an RFC 3339 string" }
+    }
+    let extras: Vec<(str, std.json.Value)> = []
+    let n = std.num.min<u64>(ks.len(), vs.len())
+    for i in 0u64..n {
+        let k = ks[i]
+        if k == "access_token" || k == "refresh_token" || k == "token_type" || k == "scope" || k == "expires_at" || k == "id_token" {
+            continue
+        }
+        extras.push((k.clone(), vs[i].clone()))
+    }
+    AccountEntry {
+        name: name.clone(),
+        token: Token { access: Secret.new(access), refresh, id: .None, kind, scopes, expires },
+        extras,
+    }
+}
+
+priv fn push_json_account(mut out: std.bytes.Bytes, entry: AccountEntry) {
+    out.push_byte('{')
+    out.push_str("\"access_token\":")
+    let acc = entry.token.access.reveal()
+    defer std.text.zeroize(mut acc)
+    let enc_acc = std.json.encode<str>(acc)
+    defer std.text.zeroize(mut enc_acc)
+    out.push_str(enc_acc)
+    if entry.token.refresh is .Some(rt) && !rt.is_empty() {
+        out.push_str(",\"refresh_token\":")
+        let rts = rt.reveal()
+        defer std.text.zeroize(mut rts)
+        let enc_rts = std.json.encode<str>(rts)
+        defer std.text.zeroize(mut enc_rts)
+        out.push_str(enc_rts)
+    }
+    out.push_str(",\"token_type\":")
+    let kind = if entry.token.kind.is_empty() { "Bearer" } else { entry.token.kind.clone() }
+    out.push_str(std.json.encode<str>(kind))
+    if !entry.token.scopes.is_empty() {
+        out.push_str(",\"scope\":")
+        out.push_str(std.json.encode<str>(std.text.join(entry.token.scopes, " ")))
+    }
+    if entry.token.expires is .Some(ts) {
+        out.push_str(",\"expires_at\":")
+        out.push_str(std.json.encode<str>(std.time.format_rfc3339(ts)))
+    }
+    for ex in entry.extras {
+        out.push_byte(',')
+        out.push_str(std.json.encode<str>(ex.0))
+        out.push_byte(':')
+        out.push_str(std.json.encode<std.json.Value>(ex.1))
+    }
+    out.push_byte('}')
+}
+
+priv fn encode_store_doc(doc: StoreDoc) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"login\":1")
+    for ex in doc.top_extras {
+        out.push_byte(',')
+        out.push_str(std.json.encode<str>(ex.0))
+        out.push_byte(':')
+        out.push_str(std.json.encode<std.json.Value>(ex.1))
+    }
+    out.push_str(",\"accounts\":{")
+    for i in 0u64..doc.accounts.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(std.json.encode<str>(doc.accounts[i].name))
+        out.push_byte(':')
+        push_json_account(mut out, doc.accounts[i])
+    }
+    out.push_str("}}\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv const MAX_STORE_BYTES: u64 = 16_777_216u64
+
+priv fn read_store_doc(resolved: str, display_path: str) -> StoreDoc needs { std.sys.Fs } fails { Error } {
+    let raw_res = try std.sys.Fs.read_regular_bounded(resolved, MAX_STORE_BYTES)
+    let raw_bytes = match move raw_res {
+        .Ok(b) => move b
+        .Err(e) => {
+            if e.kind is .NotFound { return StoreDoc {} }
+            fail Error.Store { path: display_path.clone(), detail: "failed to read token store: ${io_kind_detail(e)}" }
+        }
+    }
+    let raw = match try raw_bytes.to_str() {
+        .Ok(s) => move s
+        .Err(_) => fail Error.Store { path: display_path.clone(), detail: "token store contains invalid UTF-8" }
+    }
+    let root = match try std.json.decode<std.json.Value>(raw) {
+        .Ok(v) => move v
+        .Err(_) => fail Error.Store { path: display_path.clone(), detail: "token store contains invalid JSON" }
+    }
+    let .Object { keys, values } = move root else {
+        fail Error.Store { path: display_path.clone(), detail: "token store root must be a JSON object" }
+    }
+    let ks = keys.view_of()
+    let vs = values.view_of()
+    ensure_unique_json_keys(ks, display_path, "token store root contains duplicate JSON key")?
+    match json_obj_get(ks, vs, "login") {
+        .Some(.Number { value }) if value.text == "1" => ()
+        _ => fail Error.Store { path: display_path.clone(), detail: "token store has missing or unsupported login format version" }
+    }
+    let .Some(.Object { keys: akeys, values: avals }) = json_obj_get(ks, vs, "accounts") else {
+        fail Error.Store { path: display_path.clone(), detail: "token store missing accounts object" }
+    }
+    let top_extras: Vec<(str, std.json.Value)> = []
+    let n = std.num.min<u64>(ks.len(), vs.len())
+    for i in 0u64..n {
+        let k = ks[i]
+        if k == "login" || k == "accounts" { continue }
+        top_extras.push((k.clone(), vs[i].clone()))
+    }
+    let accounts: Vec<AccountEntry> = []
+    let aks = akeys.view_of()
+    let avs = avals.view_of()
+    ensure_unique_json_keys(aks, display_path, "token store contains duplicate account entry")?
+    let an = std.num.min<u64>(aks.len(), avs.len())
+    for i in 0u64..an {
+        accounts.push(decode_account_entry(aks[i], avs[i], display_path)?)
+    }
+    StoreDoc { top_extras, accounts }
+}
+
+priv fn enforce_mode_0600(resolved: str, display_path: str) needs { std.sys.Fs } fails { Error } {
+    let st = match try std.sys.Fs.lstat(resolved) {
+        .Ok(s) => s
+        .Err(e) => fail Error.Store { path: display_path.clone(), detail: "failed to inspect store file mode: ${io_kind_detail(e)}" }
+    }
+    if st.kind != .File {
+        fail Error.Store { path: display_path.clone(), detail: "store path is not a regular file" }
+    }
+    if (st.mode & 0o777u16) != 0o600u16 {
+        let fd = match try std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) {
+            .Ok(f) => move f
+            .Err(e) => fail Error.Store { path: display_path.clone(), detail: "failed to enforce 0600 mode: ${io_kind_detail(e)}" }
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        if (try std.sys.set_file_mode(fd, 0o600u32)) is .Err(e) {
+            fail Error.Store { path: display_path.clone(), detail: "failed to set store mode to 0600: ${io_kind_detail(e)}" }
+        }
+    }
+}
+
+priv fn write_store_doc_0600(resolved: str, display_path: str, doc: StoreDoc) needs { std.sys.Fs } fails { Error } {
+    let bytes = encode_store_doc(doc)
+    defer std.crypto.Wipe.wipe_in_place(mut bytes)
+    if bytes.len() > MAX_STORE_BYTES {
+        fail Error.Store { path: display_path.clone(), detail: "encoded token store exceeds the 16 MiB read limit" }
+    }
+    // `Fs.write` stages at 0600 then copies an existing file's mode; tighten any loose group/other bits (`0o077`) before writing so the staged file never inherits them, and defer owner-only mode normalization (such as `0400 -> 0600`) until after a successful write so a failed write in a read-only directory never mutates a `0400` file's mode.
+    if (try std.sys.Fs.lstat(resolved)) is .Ok(st) && st.kind == .File && (st.mode & 0o077u16) != 0u16 {
+        enforce_mode_0600(resolved, display_path)?
+    }
+    if (try std.sys.Fs.write(resolved, bytes)) is .Err(e) {
+        fail Error.Store { path: display_path.clone(), detail: "store is not writable: ${io_kind_detail(e)}" }
+    }
+    enforce_mode_0600(resolved, display_path)?
+}
+
+priv fn doc_find_index(doc: StoreDoc, account: str) -> Option<u64> {
+    doc.accounts.find_index({ e => e.name == account })
+}
+
+priv fn validate_storable_token(token: Token, display_path: str) -> Token fails { Error } {
+    if token.access.is_empty() {
+        fail Error.Store { path: display_path.clone(), detail: "cannot store token with empty access_token" }
+    }
+    if !std.text.eq_ignore_ascii_case(token.kind, "bearer") {
+        fail Error.Store { path: display_path.clone(), detail: "unsupported token_type for token store" }
+    }
+    let norm_refresh: Option<Secret> = match token.refresh {
+        .Some(rt) if !rt.is_empty() => .Some(rt.clone())
+        _ => .None
+    }
+    Token { id: .None, kind: "Bearer", refresh: norm_refresh, ..token.clone() }
+}
+
+priv fn file_store_update(
+    path: str,
+    account: str,
+    change: |Option<Token>| -> StoreAction,
+    hub: std.sync.Mutex<RefreshHub>,
+) -> Option<Token> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let resolved = resolve_store_path(path)?
+    ensure_parent_dir_0700(resolved, path)?
+    let lock_fd = acquire_lock("${resolved}.lock", path)?
+    defer unlock_and_close(move lock_fd)
+    let doc = read_store_doc(resolved, path)?
+    let idx_opt = doc_find_index(doc, account)
+    let current: Option<Token> = match idx_opt {
+        .Some(i) => .Some(doc.accounts[i].token.clone())
+        .None => .None
+    }
+    match change(current.clone()) {
+        .Keep => current
+        .Save { token } => {
+            let stored = validate_storable_token(token, path)?
+            match idx_opt {
+                .Some(i) => { doc.accounts[i].token = stored.clone() }
+                .None => { doc.accounts.push(AccountEntry { name: account.clone(), token: stored.clone() }) }
+            }
+            write_store_doc_0600(resolved, path, doc)?
+            hub_clear_dead(hub, account)
+            .Some(stored)
+        }
+        .Remove => {
+            if idx_opt is .Some(i) {
+                let _ = doc.accounts.try_remove(i)
+                write_store_doc_0600(resolved, path, doc)?
+            }
+            hub_clear_dead(hub, account)
+            .None
+        }
+    }
+}
+
+priv fn file_store_check_writable(path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let resolved = resolve_store_path(path)?
+    ensure_parent_dir_0700(resolved, path)?
+    let lock_fd = acquire_lock("${resolved}.lock", path)?
+    defer unlock_and_close(move lock_fd)
+    let _ = read_store_doc(resolved, path)?
+    // Remove any crash-leftover probe file while `${resolved}.lock` is held (failing on any error other than NotFound so a stale probe inside a read-only directory cannot bypass the preflight), then verify directory writability with a 0600 regular file without mutating the store file's mode.
+    let probe = "${resolved}.probe.lock"
+    if (try std.sys.Fs.remove(probe)) is .Err(e) && !(e.kind is .NotFound) {
+        fail Error.Store { path: path.clone(), detail: "store is not writable: ${io_kind_detail(e)}" }
+    }
+    let pfd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe), .ReadWriteCreateNoFollow, 0o600u32) {
+        .Ok(f) => move f
+        .Err(e) => fail Error.Store { path: path.clone(), detail: "store is not writable: ${io_kind_detail(e)}" }
+    }
+    let is_reg = (try std.sys.Fs.stat_fd(pfd)) is .Ok(st) && st.kind == .File
+    std.sys.Fs.close_quiet(move pfd)
+    if !is_reg {
+        fail Error.Store { path: path.clone(), detail: "store probe path is not a regular file" }
+    }
+    if (try std.sys.Fs.remove(probe)) is .Err(e) {
+        fail Error.Store { path: path.clone(), detail: "store is not writable: ${io_kind_detail(e)}" }
+    }
+}
+
+/// File-backed `Store` storing accounts in one 0600 JSON file at `path`.
+/// Sibling files beside the resolved target `<target>` (with leaf filename `<leaf>`) are `<target>.lock`, `<target>.refresh-<hash>.lock`, `<target>.refresh-<hash>.state`, `<target>.probe.lock`, and atomic write temp files `.<leaf>*.blood-tmp-*`.
+pub layer FileStore(path: str): Store needs { std.sys.Fs, std.tasks.Tasks } {
+    let refresh_locks: std.sync.Mutex<RefreshLockTable> = std.sync.Mutex.new(RefreshLockTable {})
+    let refresh_hub: std.sync.Mutex<RefreshHub> = std.sync.Mutex.new(RefreshHub {})
+    defer close_refresh_locks(move refresh_locks)
+    defer close_refresh_hub(move refresh_hub)
+
+    fn load(account: str) -> Option<Token> fails { Error } {
+        let resolved = resolve_store_path(path)?
+        let doc = read_store_doc(resolved, path)?
+        match doc_find_index(doc, account) {
+            .Some(i) => .Some(doc.accounts[i].token.clone())
+            .None => .None
+        }
+    }
+
+    fn save(account: str, token: Token) fails { Error } {
+        let _ = file_store_update(path, account, { _cur => .Save { token: token.clone() } }, refresh_hub)?
+    }
+
+    fn remove(account: str) -> bool fails { Error } {
+        let existed = false
+        let _ = file_store_update(path, account, { cur =>
+            existed = cur is .Some(_)
+            if existed { .Remove } else { .Keep }
+        }, refresh_hub)?
+        existed
+    }
+
+    fn list() -> Vec<AccountInfo> fails { Error } {
+        let resolved = resolve_store_path(path)?
+        let doc = read_store_doc(resolved, path)?
+        let out: Vec<AccountInfo> = []
+        for entry in doc.accounts {
+            out.push(account_info_from_token(entry.name, entry.token))
+        }
+        out
+    }
+
+    fn update(account: str, change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        file_store_update(path, account, change, refresh_hub)?
+    }
+
+    fn check_writable() fails { Error } { file_store_check_writable(path)? }
+
+    fn lock_refresh(account: str) -> u64 fails { Error } {
+        let resolved = resolve_store_path(path)?
+        ensure_parent_dir_0700(resolved, path)?
+        let lock_path = "${resolved}.refresh-${account_lock_suffix(account)}.lock"
+        let fd = acquire_lock(lock_path, path)?
+        let raw = std.os.into_raw(move fd)
+        refresh_locks.with { mut tbl =>
+            let id = tbl.next_id
+            tbl.next_id += 1u64
+            tbl.open.push((id, raw))
+            id
+        }
+    }
+
+    fn unlock_refresh(handle: u64) {
+        if handle == 0u64 { return }
+        let raw_opt: Option<i32> = refresh_locks.with { mut tbl =>
+            match tbl.open.find_index({ e => e.0 == handle }) {
+                .Some(idx) => {
+                    let raw = tbl.open[idx].1
+                    let _ = tbl.open.try_remove(idx)
+                    .Some(raw)
+                }
+                .None => .None
+            }
+        }
+        if raw_opt is .Some(raw) { unlock_and_close(std.os.from_raw(raw)) }
+    }
+
+    fn refresh_join(account: str, move sink: std.sync.Sink<FlightResult>) -> u64 {
+        hub_join(refresh_hub, account, move sink)
+    }
+    fn refresh_finish(flight_id: u64, outcome: FlightResult) {
+        hub_finish(refresh_hub, flight_id, outcome)
+    }
+    fn is_refresh_dead(account: str, rt: Secret, tok_fp: str) -> Option<str> {
+        hub_dead_reason(refresh_hub, account, rt, tok_fp)
+    }
+    fn mark_refresh_dead(account: str, rt: Secret, tok_fp: str, reason: str) {
+        let _ = hub_mark_dead(refresh_hub, account, rt, tok_fp, reason)
+    }
+    fn mark_dead_if_unchanged(account: str, expected: Token, rt: Secret, reason: str) -> Option<Token> fails { Error } {
+        let resolved = resolve_store_path(path)?
+        ensure_parent_dir_0700(resolved, path)?
+        let lock_fd = acquire_lock("${resolved}.lock", path)?
+        defer unlock_and_close(move lock_fd)
+        let doc = read_store_doc(resolved, path)?
+        let cur: Option<Token> = match doc_find_index(doc, account) {
+            .Some(i) => .Some(doc.accounts[i].token.clone())
+            .None => .None
+        }
+        if cur is .Some(latest) && latest == expected && !reason.is_empty() {
+            let _ = hub_mark_dead(refresh_hub, account, rt, token_commit_fingerprint(expected), reason)
+        }
+        cur
+    }
+    fn refresh_epoch(account: str) -> Option<u64> {
+        match try read_refresh_commit_file(path, account) {
+            .Ok(c) => .Some(c.gen)
+            .Err(_) => .None
+        }
+    }
+    fn record_refresh_commit(account: str, replaced_hash: str, new_hash: str) fails { Error } {
+        write_refresh_commit_file(path, account, RefreshCommit { replaced_hash: replaced_hash.clone(), new_hash: new_hash.clone() })?
+    }
+    fn read_refresh_commit(account: str) -> RefreshCommit fails { Error } {
+        read_refresh_commit_file(path, account)?
+    }
+}

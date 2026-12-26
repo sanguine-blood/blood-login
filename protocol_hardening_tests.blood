@@ -1,0 +1,296 @@
+/// Protocol edge-case and security tests: secret redaction, strict HTTP parsing, RFC 9207 mix-up, device 428, and headless detection.
+namespace login
+
+test "server-echoed secrets are redacted from Error.OAuth, Error.LoginNeeded, and Error.Denied" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let rt_sec = "rt/77+secret-val"
+        let cs_sec = "cs/88+secret-val"
+        let code_sec = "code/99+secret-val"
+        let ver_sec = "ver_11_secret_val"
+        let dev_sec = "dev_22_secret_val"
+
+        with_scripted_server([
+            // Refresh returns non-login_needed OAuth error echoing refresh_token and client_secret.
+            json_reply(400u16, "{\"error\":{\"code\":\"invalid_request\",\"message\":\"the token rt/77+secret-val and cs/88+secret-val failed\"}}"),
+            // Refresh returns login_needed error echoing refresh_token in description.
+            json_reply(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"revoked rt/77+secret-val\"}"),
+            // Code exchange returns error echoing code and code_verifier.
+            json_reply(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"bad code/99+secret-val with ver_11_secret_val\"}"),
+            // Device poll returns access_denied echoing device_code.
+            json_reply(200u16, "{\"device_code\":\"dev_22_secret_val\",\"user_code\":\"U-1\",\"verification_uri\":\"https://auth.example.test/dev\",\"expires_in\":60,\"interval\":1}"),
+            json_reply(400u16, "{\"error\":\"access_denied\",\"error_description\":\"denied dev_22_secret_val\"}"),
+        ]) { srv =>
+            let prov = Provider {
+                token_url: srv.url("/token"),
+                device_url: srv.url("/device"),
+                client_id: "c1",
+                client_secret: .Some(Secret.new(cs_sec)),
+            }
+            let r1 = try refresh_token_request(prov, Secret.new(rt_sec))
+            assert r1 is .Err(e1) && !std.text.show(e1).contains(rt_sec) && !std.text.show(e1).contains(cs_sec) && std.text.show(e1).contains("<secret>")
+
+            // Percent-encoded and form-encoded echoes of secrets are redacted too.
+            let enc_echo = "form=${percent_form(rt_sec)} comp=${percent_component(cs_sec)}"
+            let cleaned_echo = redact_text(enc_echo, [rt_sec.clone(), cs_sec.clone()])
+            assert !cleaned_echo.contains(percent_form(rt_sec)) && !cleaned_echo.contains(percent_component(cs_sec)) && cleaned_echo.contains("<secret>")
+
+            let tmp = std.r#test.TempDir.with_prefix("blood-login-redact-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let sp = tmp.join("auth.json")?
+            let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+            provide { FileStore(sp) } {
+                Store.save("a", Token { access: Secret.new("acc-old"), refresh: .Some(Secret.new(rt_sec)), expires: .Some(expired) })?
+                let r2 = try token(prov, "a")
+                assert r2 is .Err(.LoginNeeded { account: "a", reason }) && !reason.contains(rt_sec) && reason.contains("invalid_grant") && reason.contains("revoked")
+                // Second call returns the exact same reason without hitting the server again.
+                let r2b = try token(prov, "a")
+                assert r2b == r2
+            }
+
+            let r3 = try exchange_code(prov, Secret.new(code_sec), "http://127.0.0.1:9/cb", Secret.new(ver_sec))
+            assert r3 is .Err(e3) && !std.text.show(e3).contains(code_sec) && !std.text.show(e3).contains(ver_sec)
+
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let r4 = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                try device(prov)
+            }
+            assert r4 is .Err(.Denied { description, .. }) && !description.contains(dev_sec) && description.contains("<secret>")
+        }?
+    }
+}
+
+test "callback listener rejects duplicate query params, strict HTTP/1.x violations, and duplicate Host in reverse order" {
+    let expect = CallbackExpect {
+        host: .Ip,
+        port: 9999u16,
+        path: "/cb",
+        state: "GOODSTATE",
+        issuer: "https://issuer.example.test",
+        app_name: "Demo",
+    }
+    let ignored_reqs: Vec<str> = [
+        // Duplicate state, malformed HTTP version, bare LF smuggling, space before colon, obs-fold, duplicate Host.
+        "GET /cb?state=GOODSTATE&state=WRONG&code=c1 HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        "GET /cb?state=GOODSTATE&code=c1 HTTP/1.999\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        "GET /cb?state=GOODSTATE&code=c1 HTTP/1.1\nX-Smuggled: 1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        "GET /cb?state=GOODSTATE&code=c1 HTTP/1.1\r\nHost : 127.0.0.1:9999\r\n\r\n",
+        "GET /cb?state=GOODSTATE&code=c1 HTTP/1.1\r\n  Host: 127.0.0.1:9999\r\n\r\n",
+        "GET /cb?state=GOODSTATE&code=c1 HTTP/1.1\r\nX-Foo: bar\nHost: evil.test\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        "GET /cb?state=GOODSTATE&code=c1 HTTP/1.1\r\nHost: evil.test\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        "GET /cb?state=GOODSTATE&code=c1 HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nHost: 127.0.0.1:9999\r\n\r\n",
+    ]
+    for raw in ignored_reqs {
+        let dec = evaluate_callback_request(raw, false, expect)
+        assert dec.outcome is .None
+        assert dec.response.starts_with("HTTP/1.1 400")
+    }
+    let protocol_err_reqs: Vec<str> = [
+        // Valid Host and unique matching state with duplicate code or duplicate iss MUST end the wait with Error.Protocol.
+        "GET /cb?state=GOODSTATE&code=c1&code=c2 HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        "GET /cb?state=GOODSTATE&code=c1&iss=https%3A%2F%2Fissuer.example.test&iss=https%3A%2F%2Fevil.test HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+    ]
+    for raw in protocol_err_reqs {
+        let dec = evaluate_callback_request(raw, false, expect)
+        assert dec.outcome is .Some(.Err(.Protocol { .. }))
+        assert dec.response.starts_with("HTTP/1.1 400")
+    }
+
+    // Non-access_denied error callback ends wait with escaped HTML and Error.OAuth.
+    let dec_err = evaluate_callback_request(
+        "GET /cb?state=GOODSTATE&error=server_%3Cimg%3E&error_description=boom HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        false,
+        expect,
+    )
+    assert dec_err.outcome is .Some(.Err(.OAuth { code: "server_<img>", description: "boom", .. }))
+    assert !dec_err.response.contains("<img>") && dec_err.response.contains("&lt;img&gt;")
+
+    // Control-only error code falls back to unknown_error.
+    let dec_ctrl = evaluate_callback_request(
+        "GET /cb?state=GOODSTATE&error=%1b%0a HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        false,
+        expect,
+    )
+    assert dec_ctrl.outcome is .Some(.Err(.OAuth { code: "unknown_error", .. }))
+}
+
+test "URL validation rejects fragments, leading-zero IPv4, reserved params, and enforces RFC 9207 require_iss" {
+    assert (try validate_url("https://auth.example.test/authorize#frag", "authorize_url")) is .Err(.InvalidConfig { .. })
+    assert (try validate_url("http://127.010.0.1/token", "token_url")) is .Err(.InvalidConfig { .. })
+    assert (try validate_url("http://127.08.0.1/token", "token_url")) is .Err(.InvalidConfig { .. })
+
+    let pkce = Pkce { verifier: Secret.new("v"), challenge: "c" }
+    let bad_auth = Provider {
+        authorize_url: "https://auth.example.test/authorize",
+        token_url: "https://auth.example.test/token",
+        client_id: "c1",
+        authorize_params: [("code_challenge_method", "plain")],
+    }
+    assert (try authorize_url(bad_auth, "http://127.0.0.1:9/cb", pkce, "st")) is .Err(.InvalidConfig { .. })
+
+    // RFC 9207: discovery advertises authorization_response_iss_parameter_supported -> require_iss rejects missing iss.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        with_scripted_server([
+            .Response { status: 405u16, headers: [], body: "" },
+            json_reply(200u16, "{\"issuer\":\"__ISSUER__\",\"authorization_endpoint\":\"https://a.test/auth\",\"token_endpoint\":\"https://a.test/token\",\"authorization_response_iss_parameter_supported\":true}"),
+        ]) { srv =>
+            let issuer = srv.url("")
+            srv.state.with { mut st =>
+                if st.replies[1] is .Response { status, headers, body } {
+                    st.replies[1] = .Response { status, headers: headers.clone(), body: body.replace("__ISSUER__", issuer) }
+                }
+            }
+            let doc = discover(issuer)?
+            assert doc.iss_parameter_supported
+            let prov = doc.provider("cid")
+            assert prov.require_iss
+            let expect = CallbackExpect {
+                host: .Ip,
+                port: 9999u16,
+                path: "/cb",
+                state: "S1",
+                issuer: prov.issuer.clone(),
+                app_name: "App",
+                require_iss: true,
+            }
+            let dec = evaluate_callback_request("GET /cb?state=S1&code=c1 HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n", false, expect)
+            assert dec.outcome is .Some(.Err(.Protocol { .. }))
+        }?
+    }
+}
+
+test "parse_token_response handles scientific expires_in, rejects garbage expires_in and CRLF access_token, and strips Bidi/ANSI in Show" {
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    let t_sci = parse_token_response(200u16, "{\"access_token\":\"ok1\",\"expires_in\":3.6e3}", now, [])?
+    assert t_sci.expires == .Some(std.time.parse_rfc3339("2026-12-25T01:00:00Z")?)
+    let t_sci2 = parse_token_response(200u16, "{\"access_token\":\"ok2\",\"expires_in\":1e3}", now, [])?
+    assert t_sci2.expires == .Some(std.time.parse_rfc3339("2026-12-25T00:16:40Z")?)
+    let t_garb = parse_token_response(200u16, "{\"access_token\":\"ok3\",\"expires_in\":\"3600.garbage\"}", now, [])?
+    assert t_garb.expires is .None
+
+    // Control characters / CRLF in access_token rejected.
+    assert (try parse_token_response(200u16, "{\"access_token\":\"bad\\r\\nX-Inject: 1\"}", now, [])) is .Err(.Protocol { .. })
+
+    // Unicode Bidi RLO (U+202E) and ANSI ESC stripped in sanitize_text and Token/AccountInfo/Discovery Show.
+    let bidi = "safe\u{202E}spoof\u{2028}line"
+    let cleaned = sanitize_text(bidi)
+    assert cleaned == "safespoofline"
+
+    let tok = parse_token_response(200u16, "{\"access_token\":\"ok\",\"scope\":\"read\\u001b[31m write\"}", now, [])?
+    assert !std.text.show(tok).contains("\u{001b}")
+    let info = AccountInfo { name: "acct\u{001b}[2J", scopes: ["sc\u{202E}x"] }
+    assert !std.text.show(info).contains("\u{001b}") && !std.text.show(info).contains("\u{202E}")
+    let disc = Discovery { issuer: "https://a.test", token_url: "https://a.test/t", scopes_supported: ["s\u{001b}[31m"] }
+    assert !std.text.show(disc).contains("\u{001b}")
+}
+
+test "device flow handles 428 error bodies, 200 top-level code, exponential backoff doubling, and token_params" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        // 428 with slow_down must add +5s, 428 with empty/precondition_required stays pending, two drops double backoff without shrinking below interval, and token_params are sent.
+        with_scripted_server([
+            // Device auth 200 with benign top-level "code" field must NOT fail.
+            json_reply(200u16, "{\"code\":\"ok\",\"device_code\":\"dc1\",\"user_code\":\"U1\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":300,\"interval\":5}"),
+            // 428 with non-authorization_pending body stays pending.
+            json_reply(428u16, "{\"error\":\"precondition_required\"}"),
+            // 428 with slow_down increases interval from 5s to 10s.
+            json_reply(428u16, "{\"error\":\"slow_down\"}"),
+            // Two drops in a row: backoff 10s then min(max_backoff=12, 20)=12 (must NOT drop below interval=10; test max_backoff=8 too -> floor at interval=10).
+            .Drop,
+            .Drop,
+            json_reply(200u16, "{\"access_token\":\"dev-final\",\"token_type\":\"Bearer\"}"),
+        ]) { srv =>
+            let prov = Provider {
+                token_url: srv.url("/token"),
+                device_url: srv.url("/device"),
+                client_id: "c1",
+                token_params: [("resource", "https://api.example.test")],
+            }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let tok = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                let t = device(prov, DeviceOptions { max_backoff_secs: 8u64 })?
+                // 5s (init) + 5s (428 pending) + 10s (after 428 slow_down) + 10s (drop 1) + 10s (drop 2, floored at interval=10 even though max_backoff=8) = 40s!
+                assert std.sys.Clock.TestControl.reading() >= 40_000_000_000u64
+                t
+            }
+            assert tok.access.reveal() == "dev-final"
+            let reqs = srv.requests()
+            assert reqs[1].form_param("resource") == .Some("https://api.example.test")
+        }?
+
+        // 428 with access_denied terminates immediately with Error.Denied.
+        with_scripted_server([
+            json_reply(200u16, "{\"device_code\":\"dc2\",\"user_code\":\"U2\",\"verification_uri\":\"https://a.test/dev\",\"expires_in\":60,\"interval\":5}"),
+            json_reply(428u16, "{\"error\":\"access_denied\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), device_url: srv.url("/device"), client_id: "c1" }
+            let log = std.sync.Shared.new_mutex(PromptLog {})
+            defer std.sync.Shared.release_mutex(move log)
+            let res = provide { std.sys.Clock.Test, RecordingPrompt(move log.share()) } {
+                std.sys.Clock.Test.reset()
+                try device(prov)
+            }
+            assert res is .Err(.Denied { code: "access_denied", .. })
+        }?
+    }
+}
+
+test "is_headless_session_for enforces SSH and Linux display rules on every platform, and localhost accepts IPv6" {
+    provide { std.sys.Env.Test } {
+        // SSH_CLIENT and SSH_TTY both mark headless on macOS and Linux.
+        std.sys.Env.Test.set("SSH_CLIENT", "1.2.3.4 1 2")
+        assert is_headless_session_for(.MacOs)
+        assert is_headless_session_for(.Linux)
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SSH_TTY", "/dev/pts/0")
+        assert is_headless_session_for(.MacOs)
+        assert is_headless_session_for(.Linux)
+    }
+    provide { std.sys.Env.Test } {
+        // No display: macOS has Aqua (not headless), Linux without DISPLAY/WAYLAND_DISPLAY IS headless.
+        assert !is_headless_session_for(.MacOs)
+        assert is_headless_session_for(.Linux)
+        std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-0")
+        assert !is_headless_session_for(.Linux)
+    }
+
+    // IPv6 ::1 callback test when host supports ::1.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let has_v6 = match try std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0u16), std.sys.ListenOptions {}) {
+            .Ok(fd) => { srv_fd_close(move fd); true }
+            .Err(_) => false
+        }
+        if has_v6 {
+            let l = callback_bind(Redirect { host: .Localhost, ports: [], path: "/cb" })?
+            assert l.v6_raw >= 0i32
+            let port = l.port
+            let wake = std.sync.Channel.unbounded<Result<Secret, Error>>()
+            defer std.sync.Channel.release(move wake)
+            defer callback_close(move l)
+            scope {
+                let w = fork { callback_wait(l, "v6-state", "", "App", 5_000u64, wake)? }
+                let conn = try std.sys.Net.connect(std.sys.SocketAddr.localhost_v6(port), .None)
+                let resp = match move conn {
+                    .Ok(c) => {
+                        defer srv_fd_close(move c)
+                        let _ = srv_send_all(c, std.bytes.of_str("GET /cb?state=v6-state&code=v6-code HTTP/1.1\r\nHost: [::1]:$port\r\n\r\n"))
+                        let out = std.bytes.Bytes.new()
+                        loop {
+                            if !srv_ready(c, .Readable) { break }
+                            let n = std.sys.Net.recv_upto(c, mut out, 4096u64) ?? 0u64
+                            if n == 0u64 { break }
+                        }
+                        std.text.from_utf8_lossy(out.view_of())
+                    }
+                    .Err(_) => ""
+                }
+                let got = std.tasks.Task.join(move w)
+                assert resp.starts_with("HTTP/1.1 200")
+                assert got is .Ok(sec) && sec.reveal() == "v6-code"
+            }
+        }
+    }
+}

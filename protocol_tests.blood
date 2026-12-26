@@ -1,0 +1,384 @@
+/// Stage 1 tests for Secret, Provider, Token, PKCE, state, URL checks, authorize URL, form encoding, client auth, and token responses.
+namespace login
+
+priv fn test_provider(token_url: str) -> Provider {
+    Provider {
+        authorize_url: "https://auth.example.test/authorize",
+        token_url: token_url.clone(),
+        client_id: "client-123",
+    }
+}
+
+priv fn assert_no_secret(haystack: str, secrets: [str]) {
+    for s in secrets {
+        assert !s.is_empty()
+        assert !haystack.contains(s)
+    }
+}
+
+test "Secret hides its value in Show and compares in constant time" {
+    let s1 = Secret.new("super-secret-value-1")
+    let s2 = Secret.new("super-secret-value-1")
+    let s3 = Secret.new("super-secret-value-2")
+    let s4 = Secret.new("short")
+    assert s1 == s2
+    assert s1 != s3
+    assert s1 != s4
+    assert s1.reveal() == "super-secret-value-1"
+    assert !s1.is_empty()
+    assert Secret.empty().is_empty()
+    assert std.text.show(s1) == "<secret>"
+
+    let prov = Provider {
+        authorize_url: "https://auth.example.test/authorize",
+        token_url: "https://auth.example.test/token",
+        client_id: "cid-1",
+        client_secret: .Some(Secret.new("client-sec-999")),
+    }
+    let tok = Token {
+        access: Secret.new("acc-sec-111"),
+        refresh: .Some(Secret.new("ref-sec-222")),
+        id: .Some(Secret.new("id-sec-333")),
+    }
+    assert_no_secret(std.text.show(prov), ["client-sec-999"])
+    assert_no_secret(std.text.show(tok), ["acc-sec-111", "ref-sec-222", "id-sec-333"])
+}
+
+test "PKCE matches RFC 7636 Appendix B and generated verifier/state satisfy length and alphabet rules" {
+    // RFC 7636 Appendix B exact test vector.
+    let raw: Vec<u8> = [
+        116u8, 24u8, 223u8, 180u8, 151u8, 153u8, 224u8, 37u8,
+        79u8, 250u8, 96u8, 125u8, 216u8, 173u8, 187u8, 186u8,
+        22u8, 212u8, 37u8, 77u8, 105u8, 214u8, 191u8, 240u8,
+        91u8, 88u8, 5u8, 88u8, 83u8, 132u8, 141u8, 121u8,
+    ]
+    let verifier = std.enc.base64_str(raw.view_of(), .UrlNoPad)
+    assert verifier == "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    assert pkce_challenge(verifier) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+    provide { std.sys.Random.Live } {
+        let p1 = generate_pkce()?
+        let p2 = generate_pkce()?
+        let v1 = p1.verifier.reveal()
+        assert v1.len() >= 43u64 && v1.len() <= 128u64
+        assert p1.challenge == pkce_challenge(v1)
+        assert p1.verifier != p2.verifier
+        assert_no_secret(std.text.show(p1), [v1.clone()])
+        for i in 0u64..v1.len() {
+            let b = v1.byte(i)
+            let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+            assert ok
+        }
+        let st1 = generate_state()?
+        let st2 = generate_state()?
+        // 128 bits in base64url without padding is at least 22 characters.
+        assert st1.len() >= 22u64
+        assert st1 != st2
+        for i in 0u64..st1.len() {
+            let b = st1.byte(i)
+            let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+            assert ok
+        }
+    }
+}
+
+test "URL validation accepts https and loopback http and rejects non-loopback http" {
+    assert (try validate_url("https://auth.example.com/token", "token_url")) is .Ok(_)
+    assert (try validate_url("http://127.0.0.1:8080/token", "token_url")) is .Ok(_)
+    assert (try validate_url("http://localhost:1455/token", "token_url")) is .Ok(_)
+    assert (try validate_url("http://[::1]:9000/token", "token_url")) is .Ok(_)
+
+    for bad in [
+        "",
+        "http://example.com/token",
+        "http://127.0.0.1.evil.com/token",
+        "http://localhost.evil.com/token",
+        "http://10.0.0.1/token",
+        "http://0.0.0.0/token",
+        "ftp://example.com/token",
+        "not-a-url",
+    ] {
+        assert (try validate_url(bad, "token_url")) is .Err(.InvalidConfig { .. })
+    }
+}
+
+test "authorize_url encodes parameters, preserves existing query, and omits secrets" {
+    let prov = Provider {
+        authorize_url: "https://auth.example.test/oauth/authorize?tenant=acme",
+        token_url: "https://auth.example.test/oauth/token",
+        client_id: "cid+1/2",
+        client_secret: .Some(Secret.new("do-not-put-in-url")),
+        scopes: ["openid", "profile", "offline_access"],
+        authorize_params: [("access_type", "offline"), ("prompt", "consent")],
+    }
+    let pkce = Pkce {
+        verifier: Secret.new("verifier-secret-xyz"),
+        challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+    }
+    let url = authorize_url(prov, "http://127.0.0.1:1455/auth/callback", pkce, "state-abc-123")?
+    assert url.starts_with("https://auth.example.test/oauth/authorize?tenant=acme&")
+    assert url.contains("response_type=code")
+    assert url.contains("client_id=cid%2B1%2F2")
+    assert url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback")
+    assert url.contains("scope=openid%20profile%20offline_access")
+    assert url.contains("code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    assert url.contains("code_challenge_method=S256")
+    assert url.contains("state=state-abc-123")
+    assert url.contains("access_type=offline")
+    assert url.contains("prompt=consent")
+    assert_no_secret(url, ["verifier-secret-xyz", "do-not-put-in-url"])
+}
+
+test "token endpoint sends form, Connection close, token_params, and client auth in Body or Basic" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let ok_json = "{\"access_token\":\"acc-1\",\"refresh_token\":\"ref-1\",\"id_token\":\"id-1\",\"token_type\":\"bearer\",\"expires_in\":3600,\"scope\":\"read write\"}"
+        with_scripted_server([json_reply(200u16, ok_json), json_reply(200u16, ok_json)]) { srv =>
+            let body_prov = Provider {
+                token_url: srv.url("/token"),
+                client_id: "id:one",
+                client_secret: .Some(Secret.new("sec/one+two")),
+                secret_in: .Body,
+                token_params: [("resource", "https://api.example.test/mcp")],
+            }
+            let tok1 = exchange_code(body_prov, Secret.new("code-abc"), "http://127.0.0.1:9999/cb", Secret.new("ver-xyz"))?
+            assert tok1.access.reveal() == "acc-1"
+            assert tok1.refresh == .Some(Secret.new("ref-1"))
+            assert tok1.id == .Some(Secret.new("id-1"))
+            assert tok1.kind == "Bearer"
+            assert tok1.scopes == ["read", "write"]
+            assert tok1.expires is .Some(_)
+
+            let basic_prov = Provider {
+                token_url: srv.url("/token"),
+                client_id: "id:one",
+                client_secret: .Some(Secret.new("sec/one+two")),
+                secret_in: .Basic,
+                token_params: [("resource", "https://api.example.test/mcp")],
+            }
+            let _ = refresh_token_request(basic_prov, Secret.new("ref-1"))?
+
+            let reqs = srv.requests()
+            assert reqs.len() == 2u64
+            // First request: SecretIn.Body code exchange.
+            assert reqs[0].header("Content-Type") == .Some("application/x-www-form-urlencoded")
+            assert reqs[0].header("Accept") == .Some("application/json")
+            assert reqs[0].header("Connection") == .Some("close")
+            assert reqs[0].header("Authorization") is .None
+            assert reqs[0].form_param("grant_type") == .Some("authorization_code")
+            assert reqs[0].form_param("client_id") == .Some("id:one")
+            assert reqs[0].form_param("client_secret") == .Some("sec/one+two")
+            assert reqs[0].form_param("code") == .Some("code-abc")
+            assert reqs[0].form_param("code_verifier") == .Some("ver-xyz")
+            assert reqs[0].form_param("redirect_uri") == .Some("http://127.0.0.1:9999/cb")
+            assert reqs[0].form_param("resource") == .Some("https://api.example.test/mcp")
+
+            // Second request: SecretIn.Basic refresh, RFC 6749 section 2.3.1 percent-encoded credentials.
+            assert reqs[1].header("Connection") == .Some("close")
+            let expected_basic = "Basic ${std.enc.base64_str(std.bytes.of_str("id%3Aone:sec%2Fone%2Btwo").view_of(), .Standard)}"
+            assert reqs[1].header("Authorization") == .Some(expected_basic)
+            assert reqs[1].form_param("client_secret") is .None
+            assert reqs[1].form_param("grant_type") == .Some("refresh_token")
+            assert reqs[1].form_param("refresh_token") == .Some("ref-1")
+            assert reqs[1].form_param("resource") == .Some("https://api.example.test/mcp")
+        }?
+    }
+}
+
+test "parse_token_response handles expires_in, token_type, error shapes, status 200 errors, and control characters" {
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    // Numeric, string, missing, null, zero, negative expires_in.
+    let t_num = parse_token_response(200u16, "{\"access_token\":\"a\",\"expires_in\":120}", now, [])?
+    assert t_num.expires == .Some(std.time.parse_rfc3339("2026-12-25T00:02:00Z")?)
+    assert t_num.kind == "Bearer"
+
+    let t_str = parse_token_response(200u16, "{\"access_token\":\"a\",\"expires_in\":\"300\",\"token_type\":\"BEARER\"}", now, [])?
+    assert t_str.expires == .Some(std.time.parse_rfc3339("2026-12-25T00:05:00Z")?)
+    assert t_str.kind == "Bearer"
+
+    for endless in [
+        "{\"access_token\":\"a\"}",
+        "{\"access_token\":\"a\",\"expires_in\":null}",
+        "{\"access_token\":\"a\",\"expires_in\":0}",
+        "{\"access_token\":\"a\",\"expires_in\":-60}",
+        "{\"access_token\":\"a\",\"expires_in\":\"0\"}",
+        "{\"access_token\":\"a\",\"expires_in\":\"-10\"}",
+    ] {
+        let t = parse_token_response(200u16, endless, now, [])?
+        assert t.expires is .None
+    }
+
+    // Unsupported token_type fails.
+    for bad_type in [
+        "{\"access_token\":\"a\",\"token_type\":\"MAC\"}",
+        "{\"access_token\":\"a\",\"token_type\":\"DPoP\"}",
+        "{\"access_token\":\"a\",\"token_type\":123}",
+    ] {
+        assert (try parse_token_response(200u16, bad_type, now, [])) is .Err(.Protocol { .. })
+    }
+
+    // String error even on HTTP 200, with control chars stripped.
+    let e200 = try parse_token_response(200u16, "{\"error\":\"bad_\\u001b[31mcode\",\"error_description\":\"line1\\r\\nline2\\u0007\",\"access_token\":\"ignored\"}", now, [])
+    assert e200 == .Err(.OAuth { code: "bad_[31mcode", description: "line1line2", status: 200u16 })
+
+    // Nested error object (OpenAI/Codex format).
+    let eobj = try parse_token_response(401u16, "{\"error\":{\"code\":\"refresh_token_reused\",\"message\":\"already\\nused\"}}", now, [])
+    assert eobj == .Err(.OAuth { code: "refresh_token_reused", description: "alreadyused", status: 401u16 })
+
+    // Top-level code without error member.
+    let etop = try parse_token_response(400u16, "{\"code\":\"refresh_token_expired\",\"message\":\"expired\"}", now, [])
+    assert etop == .Err(.OAuth { code: "refresh_token_expired", description: "expired", status: 400u16 })
+
+    // 3xx redirect status is refused even when body contains JSON.
+    let eredir = try parse_token_response(302u16, "{\"access_token\":\"should-never-accept\"}", now, [])
+    assert eredir is .Err(.Http { detail }) && detail.contains("redirect")
+}
+
+test "token endpoint refuses redirects, oversized bodies, non-loopback http, and respects timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        // Non-loopback http URL refused before network.
+        let bad_prov = test_provider("http://example.com/token")
+        assert (try exchange_code(bad_prov, Secret.new("c"), "http://127.0.0.1:9/cb", Secret.new("v"))) is .Err(.InvalidConfig { .. })
+
+        // Redirect refused.
+        with_scripted_server([redirect_reply("http://127.0.0.1:1/other")]) { srv =>
+            let prov = test_provider(srv.url("/token"))
+            let res = try exchange_code(prov, Secret.new("secret-code-1"), "http://127.0.0.1:9/cb", Secret.new("secret-ver-1"))
+            assert res is .Err(.Http { .. })
+            if res is .Err(e) {
+                assert_no_secret(std.text.show(e), ["secret-code-1", "secret-ver-1"])
+            }
+        }?
+
+        // Response > 1 MiB refused.
+        let big = std.bytes.Bytes.with_capacity(MAX_ENDPOINT_RESPONSE_BYTES + 256u64)
+        big.push_str("{\"access_token\":\"")
+        for _ in 0u64..(MAX_ENDPOINT_RESPONSE_BYTES + 64u64) { big.push_byte('a') }
+        big.push_str("\"}")
+        let big_str = big.to_str()?
+        with_scripted_server([json_reply(200u16, big_str)]) { srv =>
+            let prov = test_provider(srv.url("/token"))
+            assert (try exchange_code(prov, Secret.new("c"), "http://127.0.0.1:9/cb", Secret.new("v"))) is .Err(.Http { .. })
+        }?
+
+        // Timeout against hanging server.
+        with_scripted_server([.Hang]) { srv =>
+            let prov = test_provider(srv.url("/token"))
+            let res = try exchange_code(prov, Secret.new("c"), "http://127.0.0.1:9/cb", Secret.new("v"), 150u64)
+            srv.release()
+            assert res is .Err(.TimedOut { .. })
+        }?
+    }
+}
+
+test "parse_token_response property over generated bodies never crashes and never succeeds without access_token" {
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    verify.property(seed: 20261225u64, trials: 250u64) { mut t =>
+        let status_choices: Vec<u16> = [200u16, 201u16, 302u16, 400u16, 401u16, 500u16]
+        let status = status_choices[t.pick(status_choices.len())]
+        let shape = t.pick(5u64)
+        let body = if shape == 0u64 {
+            // Arbitrary bytes / malformed JSON.
+            let raw = t.vec(40u64, { mut tt => tt.draw<u8>() })
+            std.text.from_utf8_lossy(raw.view_of())
+        } else if shape == 1u64 {
+            // Object with optional access_token, error, expires_in, token_type.
+            let acc_opt = t.pick(4u64)
+            let acc = if acc_opt == 0u64 { "" } else if acc_opt == 1u64 { "\"access_token\":\"\"" } else if acc_opt == 2u64 { "\"access_token\":123" } else { "\"access_token\":\"tok-ok\"" }
+            let err_opt = t.pick(4u64)
+            let err = if err_opt == 0u64 { "" } else if err_opt == 1u64 { "\"error\":\"invalid_grant\"" } else if err_opt == 2u64 { "\"error\":{\"code\":\"reused\"}" } else { "\"error\":null" }
+            let exp_opt = t.pick(6u64)
+            let exp = if exp_opt == 0u64 { "" } else if exp_opt == 1u64 { "\"expires_in\":0" } else if exp_opt == 2u64 { "\"expires_in\":-99" } else if exp_opt == 3u64 { "\"expires_in\":\"3600\"" } else if exp_opt == 4u64 { "\"expires_in\":9999999999999999999" } else { "\"expires_in\":\"bogus\"" }
+            let typ_opt = t.pick(4u64)
+            let typ = if typ_opt == 0u64 { "" } else if typ_opt == 1u64 { "\"token_type\":\"Bearer\"" } else if typ_opt == 2u64 { "\"token_type\":\"MAC\"" } else { "\"token_type\":null" }
+            let parts: Vec<str> = []
+            if !acc.is_empty() { parts.push(acc) }
+            if !err.is_empty() { parts.push(err) }
+            if !exp.is_empty() { parts.push(exp) }
+            if !typ.is_empty() { parts.push(typ) }
+            "{${std.text.join(parts, ",")}}"
+        } else if shape == 2u64 {
+            "{\"code\":\"top_err\",\"message\":\"x\"}"
+        } else if shape == 3u64 {
+            "[1,2,3]"
+        } else {
+            "null"
+        }
+        match try parse_token_response(status, body, now, []) {
+            .Ok(tok) => !tok.access.is_empty() && tok.kind == "Bearer" && status >= 200u16 && status < 300u16
+            .Err(_) => true
+        }
+    }
+}
+
+test "provider endpoint queries reject reserved names after form decoding and keep extensions" {
+    let prov = Provider {
+        authorize_url: "https://auth.test/login?tenant=one",
+        token_url: "https://auth.test/token?tenant=one",
+        token_params: [("resource", "first"), ("resource", "second")],
+        client_id: "cli",
+    }
+    validate_provider_urls(prov)?
+    for key in ["state", "%73tate", "redirect_uri", "code_challenge_method", "scope"] {
+        assert (try validate_provider_urls(Provider { authorize_url: "https://auth.test/login?tenant=one&$key=x", ..prov.clone() })) is .Err(.InvalidConfig { .. })
+    }
+    for key in ["grant_type", "%67rant_type", "code_verifier", "client_secret", "device_code"] {
+        assert (try validate_provider_urls(Provider { token_url: "https://auth.test/token?$key=x", ..prov.clone() })) is .Err(.InvalidConfig { .. })
+    }
+}
+
+test "omitted scope uses the request on code exchange and a narrowed refresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), MemoryStore() } {
+        let prov = Provider { token_url: "https://id.example/token", client_id: "cli", scopes: ["read", "write"] }
+        http.ClientStubCtrl.on_post("/token", 200u16, "{\"access_token\":\"access-one\",\"refresh_token\":\"refresh-one\"}")
+        let initial = exchange_code(prov, Secret.new("code-one"), "http://127.0.0.1:9/cb", Secret.new("verifier-one"))?
+        assert initial.scopes == ["read", "write"]
+        Store.save("a", initial)?
+        let narrowed = Provider { token_params: [("scope", "read")], ..prov }
+        let tok = renew(narrowed, "a", initial.access)?
+        assert tok.scopes == ["read"]
+        assert Store.load("a")? is .Some(saved) && saved.scopes == ["read"]
+    }
+}
+
+test "benign code extensions preserve rotated credentials and explicit scope while error codes still win" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), MemoryStore() } {
+        let prov = Provider { token_url: "https://id.example/token", client_id: "cli", token_params: [("scope", "read write")] }
+        http.ClientStubCtrl.on_post("/token", 200u16, "{\"access_token\":\"new-token\",\"refresh_token\":\"rotated-token\",\"code\":\"ok\",\"scope\":\"read\"}")
+        Store.save("a", Token { access: Secret.new("old-token"), refresh: .Some(Secret.new("refresh-one")) })?
+        let tok = renew(prov, "a", Secret.new("old-token"))?
+        assert tok.scopes == ["read"]
+        assert Store.load("a")? is .Some(saved) && saved.refresh == .Some(Secret.new("rotated-token"))
+        let now = std.sys.Clock.wall()
+        assert (try parse_token_response(200u16, "{\"code\":\"vendor_problem\"}", now, [])) is .Err(.OAuth { code: "vendor_problem", .. })
+        assert (try parse_token_response(200u16, "{\"access_token\":\"abc\",\"code\":\"ok\",\"error\":\"invalid_grant\"}", now, [])) is .Err(.OAuth { code: "invalid_grant", .. })
+    }
+}
+
+test "device and revocation endpoint queries reject collisions with generated form fields" {
+    let prov = Provider { token_url: "https://id.example/token", client_id: "cli" }
+    assert (try validate_provider_urls(Provider { device_url: "https://id.example/device?client%5Fid=x", ..prov.clone() })) is .Err(.InvalidConfig { .. })
+    assert (try validate_provider_urls(Provider { revoke_url: "https://id.example/revoke?token=x", ..prov })) is .Err(.InvalidConfig { .. })
+}
+
+test "configured login errors win over token-shaped responses with a top-level code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), MemoryStore() } {
+        let prov = Provider { token_url: "https://id.example/token", client_id: "cli", login_needed: ["reauthenticate"] }
+        http.ClientStubCtrl.on_post("/token", 200u16, "{\"access_token\":\"not-valid\",\"code\":\"reauthenticate\"}")
+        Store.save("a", Token { access: Secret.new("old-token"), refresh: .Some(Secret.new("refresh-one")) })?
+        assert (try renew(prov, "a", Secret.new("old-token"))) is .Err(.LoginNeeded { .. })
+    }
+}
+
+test "token scope must use one form field while repeated resource extensions stay valid" {
+    let prov = Provider { token_url: "https://id.example/token", client_id: "cli" }
+    let single = Provider { token_params: [("scope", "read"), ("resource", "one"), ("resource", "two")], ..prov.clone() }
+    validate_provider_urls(single)?
+    for invalid in [
+        Provider { token_url: "https://id.example/token?%73cope=write", ..single.clone() },
+        Provider { token_params: [("scope", "read"), ("scope", "write")], ..prov.clone() },
+        Provider { secret_token_params: [("scope", Secret.new("write"))], ..single },
+        Provider { secret_token_params: [("scope", Secret.new("read")), ("scope", Secret.new("write"))], ..prov },
+    ] {
+        assert (try validate_provider_urls(invalid)) is .Err(.InvalidConfig { .. })
+    }
+}

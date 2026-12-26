@@ -1,0 +1,96 @@
+/// Regression tests for recursive nested JSON secret harvesting, read-only directory stale probe preflight, and dead-refresh recording when atomic update fails.
+namespace login
+
+test "nested JSON error objects and arrays redact credentials in token and device errors" {
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+
+    // 1. Token error with nested access_token, refresh_token, id_token, and percent-encoded echo.
+    let tok_nested = "{\"error\":{\"code\":\"invalid_request\",\"access_token\":\"nested-acc-123\",\"refresh_token\":\"nested-rt-456\",\"id_token\":\"nested-id-789\",\"message\":\"bad nested-acc-123 and %6e%65%73%74%65%64-rt-456 and nested-id-789\"}}"
+    let r1 = try parse_token_response(400u16, tok_nested, now, [])
+    assert r1 is .Err(e)
+        && !std.text.show(e).contains("nested-acc-123")
+        && !std.text.show(e).contains("%6e%65%73%74%65%64-rt-456")
+        && !std.text.show(e).contains("nested-id-789")
+
+    // 2. Duplicate nested error object and array container carrying secrets.
+    let tok_arr = "{\"error\":{\"code\":\"invalid_request\",\"message\":\"leaked deep-arr-sec\"},\"details\":[{\"device_code\":\"deep-arr-sec\"}]}"
+    let r2 = try parse_token_response(400u16, tok_arr, now, [])
+    assert r2 is .Err(e) && !std.text.show(e).contains("deep-arr-sec")
+
+    // 3. Device endpoint error with nested device_code (raw and percent-encoded).
+    let dev_nested = "{\"error\":{\"code\":\"invalid_request\",\"device_code\":\"nested-dc-999\",\"message\":\"bad nested-dc-999 and %6e%65%73%74%65%64-dc-999\"}}"
+    let r3 = try parse_device_auth_response(400u16, dev_nested, [])
+    assert r3 is .Err(e)
+        && !std.text.show(e).contains("nested-dc-999")
+        && !std.text.show(e).contains("%6e%65%73%74%65%64-dc-999")
+}
+
+test "stale probe.lock inside a read-only 0500 directory still fails check_writable before sending refresh HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-roprobe-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("rodir")?
+        std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+        let sp = "${dir}/auth.json"
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        let suffix = account_lock_suffix("a")
+
+        with_scripted_server([
+            json_reply(200u16, "{\"access_token\":\"must-not-spend\",\"refresh_token\":\"rt-2\",\"expires_in\":3600}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { FileStore(sp) } {
+                Store.save("a", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-1")), expires: .Some(expired) })?
+                // Pre-create both the refresh lock and a stale owner-writable probe file while directory is still writable.
+                std.sys.write_text("${sp}.refresh-${suffix}.lock", "")?
+                std.sys.write_text("${sp}.probe.lock", "")?
+
+                // Make directory 0500 so unlinking/creating temp files fails while opening existing files still succeeds.
+                let dfd = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+                defer {
+                    std.sys.set_file_mode(dfd, 0o700u32) ?? ()
+                    std.sys.Fs.close_quiet(move dfd)
+                }
+                std.sys.set_file_mode(dfd, 0o500u32)?
+
+                // Skip only if running as root where 0500 does not block unlink.
+                let can_unlink = (try std.sys.Fs.remove("${sp}.probe.lock")) is .Ok(_)
+                if !can_unlink {
+                    let r = try token(prov, "a")
+                    assert r is .Err(.Store { path, .. }) && path == sp
+                    assert srv.request_count() == 0u64
+                }
+            }
+        }?
+    }
+}
+
+priv layer FailingUpdateBackend(): StoreBackend needs { StoreBackend } {
+    fn load(account: str) -> Option<Token> fails { Error } { StoreBackend.load(account)? }
+    fn save(account: str, token: Token) fails { Error } { StoreBackend.save(account, token)? }
+    fn remove(account: str) -> bool fails { Error } { StoreBackend.remove(account)? }
+    fn list() -> Vec<AccountInfo> fails { Error } { StoreBackend.list()? }
+    fn update(_account: str, _change: |Option<Token>| -> StoreAction) -> Option<Token> fails { Error } {
+        fail Error.Store { path: "<injected>", detail: "simulated crash before atomic commit" }
+    }
+}
+
+test "rejected refresh token is still cached as dead when mark_dead_if_unchanged update fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let expired = std.time.parse_rfc3339("2020-01-01T00:00:00Z")?
+        with_scripted_server([
+            json_reply(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"revoked\"}"),
+            json_reply(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"second call must not happen\"}"),
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), client_id: "c1" }
+            provide { MinimalCustomStore(), FailingUpdateBackend(), CoordinatedStore() } {
+                Store.save("a", Token { access: Secret.new("old"), refresh: .Some(Secret.new("rt-fail-upd")), expires: .Some(expired) })?
+                let r1 = try token(prov, "a")
+                let r2 = try token(prov, "a")
+                assert r1 is .Err(.LoginNeeded { account: "a", .. })
+                assert r2 is .Err(.LoginNeeded { account: "a", .. })
+            }
+            assert srv.request_count() == 1u64
+        }?
+    }
+}

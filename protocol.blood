@@ -1,0 +1,579 @@
+/// OAuth 2.0 protocol helpers: PKCE, state, URL checks, authorization URL, form encoding, and token requests.
+namespace login
+
+/// RFC 7636 PKCE verifier and S256 challenge pair. `Show` prints `<secret>` for `verifier`.
+@derive(std.Eq, std.Show)
+priv struct Pkce {
+    priv verifier: Secret
+    priv challenge: str
+}
+
+/// Computes the RFC 7636 S256 challenge (`BASE64URL-NOPAD(SHA256(verifier))`).
+priv fn pkce_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(verifier)
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+/// Generates a fresh 256-bit PKCE verifier (43 base64url characters) and its S256 challenge.
+priv fn generate_pkce() -> Pkce needs { std.sys.Random } fails { Error } {
+    let raw_res = try std.sys.Random.bytes(32u64)
+    let .Ok(raw) = move raw_res else {
+        fail Error.Protocol { detail: "random generator failed creating PKCE verifier" }
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    let verifier = std.enc.base64_str(raw.view_of(), .UrlNoPad)
+    defer std.text.zeroize(mut verifier)
+    let challenge = pkce_challenge(verifier)
+    Pkce { verifier: Secret.new(verifier), challenge }
+}
+
+/// Generates a fresh random `state` token with 192 bits of entropy (32 base64url characters).
+priv fn generate_state() -> str needs { std.sys.Random } fails { Error } {
+    let raw_res = try std.sys.Random.bytes(24u64)
+    let .Ok(raw) = move raw_res else {
+        fail Error.Protocol { detail: "random generator failed creating OAuth state" }
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+/// Returns `true` when `host` is a strict loopback address (`localhost`, `127.0.0.0/8`, or `::1`).
+priv fn is_loopback_host(host: str) -> bool {
+    if std.text.eq_ignore_ascii_case(host, "localhost") { return true }
+    if host == "::1" || host == "[::1]" { return true }
+    is_ipv4_loopback(host)
+}
+
+priv fn is_ipv4_loopback(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4u64 { return false }
+    let first: u64 = 0u64
+    for i in 0u64..4u64 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 3u64 { return false }
+        if p.len() > 1u64 && p.byte(0u64) == '0' { return false }
+        for j in 0u64..p.len() {
+            let b = p.byte(j)
+            if b < '0' || b > '9' { return false }
+        }
+        let parsed_n: Option<u64> = try std.num.parse_u64(p)
+        let .Some(n) = parsed_n else { return false }
+        if n > 255u64 { return false }
+        if i == 0u64 { first = n }
+    }
+    first == 127u64
+}
+
+/// Validates that `url` is well-formed, has no `#fragment`, and uses `https`, or `http` strictly on a loopback host.
+priv fn validate_url(url: str, field: str) -> http.Url fails { Error } {
+    if url.is_empty() {
+        fail Error.InvalidConfig { detail: "$field must not be empty" }
+    }
+    if url.contains("#") {
+        fail Error.InvalidConfig { detail: "$field must not contain a fragment" }
+    }
+    if has_unsafe_url_chars(url) {
+        fail Error.InvalidConfig { detail: "$field contains invalid characters" }
+    }
+    let parsed = match try http.parse_url(url) {
+        .Ok(u) => move u
+        .Err(_) => fail Error.InvalidConfig { detail: "$field is not a valid URL" }
+    }
+    if parsed.host.is_empty() {
+        fail Error.InvalidConfig { detail: "$field has an empty host" }
+    }
+    match parsed.scheme {
+        .Https => parsed
+        .Http => {
+            if is_loopback_host(parsed.host) {
+                parsed
+            } else {
+                fail Error.InvalidConfig { detail: "$field must use https (http is allowed only for loopback addresses)" }
+            }
+        }
+    }
+}
+
+/// Validates a URL received from a remote server (`Error.Protocol` on failure), optionally allowing `#fragment` for browser links and loopback `http://` only when the originating endpoint itself used loopback `http://`.
+priv fn validate_server_url(url: str, field: str, allow_fragment: bool, allow_loopback_http: bool) -> http.Url fails { Error } {
+    if url.is_empty() {
+        fail Error.Protocol { detail: "$field must not be empty" }
+    }
+    if !allow_fragment && url.contains("#") {
+        fail Error.Protocol { detail: "$field must not contain a fragment" }
+    }
+    if has_unsafe_url_chars(url) {
+        fail Error.Protocol { detail: "$field contains invalid characters" }
+    }
+    let to_parse = if allow_fragment {
+        match try url.split_once("#") {
+            .Ok(p) => p.before.clone()
+            .Err(_) => url.clone()
+        }
+    } else {
+        url.clone()
+    }
+    let parsed = match try http.parse_url(to_parse) {
+        .Ok(u) => move u
+        .Err(_) => fail Error.Protocol { detail: "$field is not a valid URL" }
+    }
+    if parsed.host.is_empty() {
+        fail Error.Protocol { detail: "$field has an empty host" }
+    }
+    match parsed.scheme {
+        .Https => parsed
+        .Http => {
+            if allow_loopback_http && is_loopback_host(parsed.host) {
+                parsed
+            } else {
+                fail Error.Protocol { detail: "$field must use https" }
+            }
+        }
+    }
+}
+
+priv fn validate_endpoint(url: str, field: str, reserved: |str| -> bool) fails { Error } {
+    let _ = validate_url(url, field)?
+    let .Ok(query) = try url.split_once("?") else { return }
+    for part in query.after.split("&") {
+        let key = match try part.split_once("=") {
+            .Ok(pair) => pair.before.clone()
+            .Err(_) => part.clone()
+        }
+        let name = ""
+        std.enc.push_percent_decode_form_lossy(mut name, key)
+        if reserved(name) {
+            fail Error.InvalidConfig { detail: "$field query contains a reserved parameter" }
+        }
+    }
+}
+
+priv fn validate_revoke_url(url: str) fails { Error } {
+    validate_endpoint(url, "revoke_url", { name =>
+        name == "token" || name == "token_type_hint" || name == "client_id" || name == "client_secret"
+    })?
+}
+
+priv fn validate_provider_urls(provider: Provider) fails { Error } {
+    if provider.client_id.is_empty() {
+        fail Error.InvalidConfig { detail: "client_id must not be empty" }
+    }
+    if provider.require_iss && provider.issuer.is_empty() {
+        fail Error.InvalidConfig { detail: "require_iss requires a non-empty issuer" }
+    }
+    validate_provider_token_params(provider)?
+    validate_endpoint(provider.token_url, "token_url", { name => name == "scope" || is_reserved_token_param(name) })?
+    if !provider.authorize_url.is_empty() {
+        validate_endpoint(provider.authorize_url, "authorize_url", { name => is_reserved_authorize_param(name) })?
+    }
+    if !provider.device_url.is_empty() {
+        validate_endpoint(provider.device_url, "device_url", { name => name == "scope" || name == "client_id" || name == "client_secret" })?
+    }
+    if !provider.revoke_url.is_empty() {
+        validate_revoke_url(provider.revoke_url)?
+    }
+    if !provider.issuer.is_empty() {
+        let _ = validate_url(provider.issuer, "issuer")?
+    }
+}
+
+priv fn is_reserved_authorize_param(name: str) -> bool {
+    name == "response_type"
+        || name == "client_id"
+        || name == "redirect_uri"
+        || name == "scope"
+        || name == "code_challenge"
+        || name == "code_challenge_method"
+        || name == "state"
+}
+
+priv fn is_reserved_token_param(name: str) -> bool {
+    name == "grant_type"
+        || name == "code"
+        || name == "redirect_uri"
+        || name == "code_verifier"
+        || name == "refresh_token"
+        || name == "device_code"
+        || name == "client_id"
+        || name == "client_secret"
+}
+
+priv fn validate_provider_token_params(provider: Provider) fails { Error } {
+    let scope_count = 0u64
+    for p in provider.token_params {
+        if p.0 == "scope" { scope_count += 1u64 }
+        if is_reserved_token_param(p.0) {
+            fail Error.InvalidConfig { detail: "token_params must not override reserved parameter '${sanitize_text(p.0)}'" }
+        }
+    }
+    for p in provider.secret_token_params {
+        if p.0 == "scope" { scope_count += 1u64 }
+        if is_reserved_token_param(p.0) {
+            fail Error.InvalidConfig { detail: "secret_token_params must not override reserved parameter '${sanitize_text(p.0)}'" }
+        }
+    }
+    if scope_count > 1u64 {
+        fail Error.InvalidConfig { detail: "supply scope only once across token_params and secret_token_params" }
+    }
+}
+
+priv fn push_provider_token_params(mut pairs: Vec<(str, str)>, provider: Provider) {
+    for tp in provider.token_params {
+        pairs.push((tp.0.clone(), tp.1.clone()))
+    }
+    for stp in provider.secret_token_params {
+        let raw_val = stp.1.reveal()
+        defer std.text.zeroize(mut raw_val)
+        pairs.push((stp.0.clone(), raw_val.clone()))
+    }
+}
+
+priv fn percent_component(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+priv fn percent_form(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Form)
+    out
+}
+
+/// Encodes `pairs` as `application/x-www-form-urlencoded`.
+priv fn form_encode(pairs: [(str, str)]) -> str {
+    let out = ""
+    for i in 0u64..pairs.len() {
+        if i > 0u64 { out.push("&") }
+        std.enc.push_percent(mut out, pairs[i].0, .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, pairs[i].1, .Form)
+    }
+    out
+}
+
+priv fn wipe_pairs(mut pairs: Vec<(str, str)>) {
+    for p in mut pairs {
+        std.text.zeroize(mut p.1)
+    }
+    pairs.clear()
+}
+
+/// Builds the browser authorization URL with PKCE S256, `state`, scopes, and `authorize_params`.
+priv fn authorize_url(provider: Provider, redirect_uri: str, pkce: Pkce, state: str) -> str fails { Error } {
+    validate_provider_urls(provider)?
+    if provider.authorize_url.is_empty() {
+        fail Error.InvalidConfig { detail: "authorize_url must not be empty" }
+    }
+    if redirect_uri.is_empty() {
+        fail Error.InvalidConfig { detail: "redirect_uri must not be empty" }
+    }
+    if pkce.challenge.is_empty() {
+        fail Error.InvalidConfig { detail: "pkce challenge must not be empty" }
+    }
+    if state.is_empty() {
+        fail Error.InvalidConfig { detail: "state must not be empty" }
+    }
+    for p in provider.authorize_params {
+        if is_reserved_authorize_param(p.0) {
+            fail Error.InvalidConfig { detail: "authorize_params must not override reserved parameter '${sanitize_text(p.0)}'" }
+        }
+    }
+    let out = provider.authorize_url.clone()
+    let joint = if !out.contains("?") {
+        "?"
+    } else if out.ends_with("?") || out.ends_with("&") {
+        ""
+    } else {
+        "&"
+    }
+    out.push(joint)
+    out.push("response_type=code&client_id=")
+    out.push(percent_component(provider.client_id))
+    out.push("&redirect_uri=")
+    out.push(percent_component(redirect_uri))
+    if !provider.scopes.is_empty() {
+        let joined = std.text.join(provider.scopes, " ")
+        out.push("&scope=")
+        out.push(percent_component(joined))
+    }
+    out.push("&code_challenge=")
+    out.push(percent_component(pkce.challenge))
+    out.push("&code_challenge_method=S256&state=")
+    out.push(percent_component(state))
+    for p in provider.authorize_params {
+        out.push("&")
+        out.push(percent_component(p.0))
+        out.push("=")
+        out.push(percent_component(p.1))
+    }
+    out
+}
+
+priv fn endpoint_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    let total = if timeout_ms > 0u64 { timeout_ms } else { DEFAULT_TOKEN_TIMEOUT_MS }
+    let conn = std.num.min<u64>(10_000u64, total)
+    http.ClientTimeout {
+        connect_ms: conn,
+        headers_ms: total,
+        total_ms: total,
+        idle_ms: total,
+    }
+}
+
+priv fn map_client_error(err: http.ClientError, context: str, secrets: [str]) -> Error {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Cancelled => Error.Cancelled
+            .Timeout { .. } => Error.TimedOut { detail: "$context timed out" }
+            .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } =>
+                Error.Http { detail: "$context redirect refused" }
+            .InvalidUrl { detail } => Error.InvalidConfig { detail: redact_text(detail, secrets) }
+            .InvalidHeader { .. } => Error.InvalidConfig { detail: "$context had invalid header" }
+            .Insecure => Error.InvalidConfig { detail: "$context requires https" }
+            .Connect { detail } => Error.Http { detail: "$context connect failed: ${redact_text(detail, secrets)}" }
+            .Dns { host, detail } => Error.Http { detail: "$context dns failed for ${redact_text(host, secrets)}: ${redact_text(detail, secrets)}" }
+            .Tls { detail, .. } => Error.Http { detail: "$context tls failed: ${redact_text(detail, secrets)}" }
+            .Transport { detail } => Error.Http { detail: "$context transport failed: ${redact_text(detail, secrets)}" }
+            .BodyRead { detail } => Error.Http { detail: "$context body read failed: ${redact_text(detail, secrets)}" }
+        }
+        .Response { status, kind, .. } => match kind {
+            .BodyTooLarge { max, .. } => Error.Http { detail: "$context response exceeded $max bytes" }
+            .Status => Error.Http { detail: "$context returned HTTP $status" }
+            .Decode { detail } => Error.Protocol { detail: "$context decode failed: ${redact_text(detail, secrets)}" }
+            .Malformed { detail } => Error.Protocol { detail: "$context malformed response: ${redact_text(detail, secrets)}" }
+        }
+    }
+}
+
+priv fn is_transient_client_error(err: http.ClientError) -> bool {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. }
+            | .Connect { .. }
+            | .Dns { .. }
+            | .Tls { kind: .Closed, .. }
+            | .Transport { .. }
+            | .BodyRead { .. } => true
+            _ => false
+        }
+        .Response { .. } => false
+    }
+}
+
+priv struct PostFormError {
+    priv err: Error
+    priv transient: bool
+}
+
+/// Single internal wrapper around `http`'s request zeroizer so coupling stays localized to one function.
+priv fn zeroize_http_request(mut req: http.ClientRequest) {
+    http.internal.zeroize_client_request(mut req)
+}
+
+priv fn wipe_optional_str(mut opt: Option<str>) {
+    let prev = std.mem.replace(mut opt, .None)
+    if move prev is .Some(s) {
+        std.text.zeroize(mut s)
+    }
+}
+
+/// Encodes `client_id` and `secret` into RFC 6749 section 2.3.1 Basic credentials (`BASE64(form(id):form(secret))`), zeroizing all intermediate buffers.
+priv fn encode_basic_credentials(client_id: str, secret: Secret) -> str {
+    let enc_id = percent_form(client_id)
+    let raw_sec = secret.reveal()
+    defer std.text.zeroize(mut raw_sec)
+    let enc_sec = percent_form(raw_sec)
+    defer std.text.zeroize(mut enc_sec)
+    let joined = "${enc_id}:${enc_sec}"
+    defer std.text.zeroize(mut joined)
+    let joined_bytes = std.bytes.of_str(joined)
+    defer std.crypto.Wipe.wipe_in_place(mut joined_bytes)
+    std.enc.base64_str(joined_bytes.view_of(), .Standard)
+}
+
+/// Sends a form-encoded POST and distinguishes transient transport failures from permanent HTTP errors.
+priv fn post_form_raw(
+    url: str,
+    provider: Provider,
+    pairs: [(str, str)],
+    timeout_ms: u64,
+    context: str,
+    secrets: [str],
+) -> (u16, str) needs { http.Client } fails { PostFormError } {
+    if (try validate_url(url, context)) is .Err(err) {
+        fail PostFormError { err, transient: false }
+    }
+    if provider.client_id.is_empty() {
+        fail PostFormError { err: Error.InvalidConfig { detail: "client_id must not be empty" }, transient: false }
+    }
+    let form_pairs: Vec<(str, str)> = []
+    defer wipe_pairs(mut form_pairs)
+    for p in pairs {
+        form_pairs.push((p.0.clone(), p.1.clone()))
+    }
+    let basic_header: Option<str> = match provider.client_secret {
+        .Some(sec) => match provider.secret_in {
+            .Basic => {
+                let b64 = encode_basic_credentials(provider.client_id, sec)
+                defer std.text.zeroize(mut b64)
+                .Some("Basic $b64")
+            }
+            .Body => {
+                form_pairs.push(("client_id", provider.client_id.clone()))
+                form_pairs.push(("client_secret", sec.reveal()))
+                .None
+            }
+        }
+        .None => {
+            form_pairs.push(("client_id", provider.client_id.clone()))
+            .None
+        }
+    }
+    defer wipe_optional_str(mut basic_header)
+    let body = form_encode(form_pairs.view_of())
+    defer std.text.zeroize(mut body)
+    let req = match try {
+        let r = http.ClientRequest.post(url)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_header("Accept", "application/json")?
+            .with_header("Connection", "close")?
+        let r = if basic_header is .Some(auth) {
+            r.with_header("Authorization", auth)?
+        } else {
+            r
+        }
+        r.with_text_body(body)
+            .with_timeout(endpoint_timeout(timeout_ms))
+            .with_max_response_bytes(MAX_ENDPOINT_RESPONSE_BYTES)
+    } {
+        .Ok(r) => move r
+        .Err(_) => fail PostFormError { err: Error.InvalidConfig { detail: "failed to construct $context request headers" }, transient: false }
+    }
+    defer zeroize_http_request(mut req)
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => move r
+        .Err(e) => {
+            let transient = is_transient_client_error(e)
+            fail PostFormError { err: map_client_error(e, context, secrets), transient }
+        }
+    }
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        fail PostFormError { err: Error.Http { detail: "$context redirect refused (HTTP ${resp.status})" }, transient: false }
+    }
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
+    (resp.status, text)
+}
+
+/// Sends a form-encoded POST to `url` with `Connection: close`, `Accept: application/json`, 1 MiB cap, and no redirects.
+priv fn post_form(
+    url: str,
+    provider: Provider,
+    pairs: [(str, str)],
+    timeout_ms: u64,
+    context: str,
+    secrets: [str],
+) -> (u16, str) needs { http.Client } fails { Error } {
+    match try post_form_raw(url, provider, pairs, timeout_ms, context, secrets) {
+        .Ok(res) => res
+        .Err(pe) => fail pe.err
+    }
+}
+
+priv fn collect_provider_secrets(provider: Provider, extra: [str]) -> Vec<str> from {} {
+    let out: Vec<str> = []
+    if provider.client_secret is .Some(cs) && !cs.is_empty() {
+        let raw_sec = cs.reveal()
+        defer std.text.zeroize(mut raw_sec)
+        out.push(raw_sec.clone())
+        if provider.secret_in is .Basic {
+            out.push(encode_basic_credentials(provider.client_id, cs))
+        }
+    }
+    for stp in provider.secret_token_params {
+        if !stp.1.is_empty() {
+            let raw_val = stp.1.reveal()
+            defer std.text.zeroize(mut raw_val)
+            out.push(raw_val.clone())
+        }
+    }
+    for s in extra {
+        if !s.is_empty() { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn post_token_pairs_classified(
+    provider: Provider,
+    mut pairs: Vec<(str, str)>,
+    timeout_ms: u64,
+    extra_secrets: [str],
+    prior_scopes: Vec<str>,
+) -> Token needs { http.Client, std.sys.Clock } fails { ClassifiedError } {
+    let secrets = collect_provider_secrets(provider, extra_secrets)
+    defer wipe_str_vec(mut secrets)
+    push_provider_token_params(mut pairs, provider)
+    let (status, body) = match try post_form(
+        provider.token_url,
+        provider,
+        pairs.view_of(),
+        timeout_ms,
+        "token endpoint",
+        secrets.view_of(),
+    ) {
+        .Ok(r) => r
+        .Err(error) => fail ClassifiedError { raw_code: "", error }
+    }
+    let now = std.sys.Clock.wall()
+    parse_token_reply(provider, pairs.view_of(), prior_scopes, status, body, now, secrets.view_of())?
+}
+
+priv fn exchange_code(
+    provider: Provider,
+    code: Secret,
+    redirect_uri: str,
+    verifier: Secret,
+    timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS,
+) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
+    validate_provider_urls(provider)?
+    let code_str = code.reveal()
+    defer std.text.zeroize(mut code_str)
+    let ver_str = verifier.reveal()
+    defer std.text.zeroize(mut ver_str)
+    let pairs: Vec<(str, str)> = [
+        ("grant_type", "authorization_code"),
+        ("code", code_str.clone()),
+        ("redirect_uri", redirect_uri.clone()),
+        ("code_verifier", ver_str.clone()),
+    ]
+    defer wipe_pairs(mut pairs)
+    let extras: Vec<str> = [code_str.clone(), ver_str.clone()]
+    defer wipe_str_vec(mut extras)
+    match try post_token_pairs_classified(provider, mut pairs, timeout_ms, extras.view_of(), provider.scopes) {
+        .Ok(tok) => tok
+        .Err(ce) => fail ce.error
+    }
+}
+
+priv fn refresh_token_request_classified(
+    provider: Provider,
+    refresh_token: Secret,
+    replaced: Token,
+    timeout_ms: u64 = DEFAULT_TOKEN_TIMEOUT_MS,
+) -> Token needs { http.Client, std.sys.Clock } fails { ClassifiedError } {
+    if (try validate_provider_urls(provider)) is .Err(error) {
+        fail ClassifiedError { raw_code: "", error }
+    }
+    let rt_str = refresh_token.reveal()
+    defer std.text.zeroize(mut rt_str)
+    let acc_str = replaced.access.reveal()
+    defer std.text.zeroize(mut acc_str)
+    let pairs: Vec<(str, str)> = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", rt_str.clone()),
+    ]
+    defer wipe_pairs(mut pairs)
+    let extras: Vec<str> = [rt_str.clone(), acc_str.clone()]
+    defer wipe_str_vec(mut extras)
+    post_token_pairs_classified(provider, mut pairs, timeout_ms, extras.view_of(), replaced.scopes)?
+}

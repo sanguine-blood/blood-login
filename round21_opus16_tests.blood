@@ -1,0 +1,47 @@
+/// Regression tests for Opus Round 16 review finding.
+namespace login
+
+test "Store.list preserves non-secret account names with control or bidi characters so list round-trips to remove and logout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tok = Token { access: Secret.new("acc-rt-99"), refresh: .Some(Secret.new("rt-rt-99")) }
+        let tab_name = "work\tprofile"
+        let bidi_name = "rtl\u{200F}acct"
+
+        // 1. MemoryStore round-trip to Store.remove and Show sanitization.
+        provide { MemoryStore() } {
+            Store.save(tab_name, tok)?
+            Store.save(bidi_name, tok)?
+            let items = Store.list()?
+            assert items.len() == 2u64
+            assert items[0].name == tab_name
+            assert items[1].name == bidi_name
+            assert !std.text.show(items[0]).contains("\t")
+            assert !std.text.show(items[1]).contains("\u{200F}")
+            assert Store.remove(items[0].name)?
+            assert Store.remove(items[1].name)?
+            assert Store.list()?.is_empty()
+        }
+
+        // 2. FileStore round-trip to logout (revoking + removing).
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-listrt-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sp = tmp.join("auth.json")?
+        with_scripted_server([
+            .Response { status: 200u16, headers: [], body: "" },
+            .Response { status: 200u16, headers: [], body: "" },
+        ]) { srv =>
+            let prov = Provider { token_url: srv.url("/token"), revoke_url: srv.url("/revoke"), client_id: "c1" }
+            provide { FileStore(sp) } {
+                Store.save(tab_name, tok)?
+                Store.save(bidi_name, tok)?
+                let items = Store.list()?
+                assert items.len() == 2u64
+                for info in items {
+                    logout(prov, info.name)?
+                }
+                assert Store.list()?.is_empty()
+            }
+            assert srv.request_count() == 2u64
+        }?
+    }
+}

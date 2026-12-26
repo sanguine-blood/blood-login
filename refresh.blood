@@ -1,0 +1,439 @@
+/// Proactive token loading, single-flight refresh, and refusal renewal.
+namespace login
+
+priv enum RefreshGoal {
+    Proactive,
+    Refused { access: Secret },
+}
+
+priv fn token_not_expiring(tok: Token, now: std.time.Timestamp) -> bool {
+    match tok.expires {
+        .None => true
+        .Some(exp) => match try std.time.add(now, std.time.seconds(REFRESH_LEEWAY_SECS)) {
+            .Ok(cutoff) => cutoff < exp
+            .Err(_) => false
+        }
+    }
+}
+
+priv fn token_will_do(tok: Token, goal: RefreshGoal, now: std.time.Timestamp) -> bool {
+    match goal {
+        .Proactive => token_not_expiring(tok, now)
+        .Refused { access } => tok.access != access && token_not_expiring(tok, now)
+    }
+}
+
+priv fn login_needed_reason(code: str, description: str) -> str {
+    if description.is_empty() { code.clone() } else { "${code}: ${description}" }
+}
+
+priv const SHIELDED_STORE_TIMEOUT_MS: i64 = 5_000i64
+
+priv struct LeadOutcome {
+    flight: FlightResult
+    orphan_to_revoke: Option<Token> = .None
+}
+
+priv fn safe_login_account(provider: Provider, account: str, tok_opt: Option<Token>) -> str {
+    let secrets = match tok_opt {
+        .Some(tok) => {
+            let tok_secs = collect_token_secrets(tok)
+            defer wipe_str_vec(mut tok_secs)
+            collect_provider_secrets(provider, tok_secs.view_of())
+        }
+        .None => collect_provider_secrets(provider, [])
+    }
+    defer wipe_str_vec(mut secrets)
+    if text_contains_secret(account, secrets.view_of()) {
+        redact_text(account, secrets.view_of())
+    } else {
+        account.clone()
+    }
+}
+
+priv fn handle_failed_refresh_atomic(
+    provider: Provider,
+    account: str,
+    replaced_tok: Token,
+    rt: Secret,
+    move ce: ClassifiedError,
+) -> FlightResult needs { Store, std.tasks.Tasks } {
+    let login_reason = match ce.error {
+        .OAuth { code, description, .. } if provider.login_needed.contains(ce.raw_code) =>
+            login_needed_reason(code, description)
+        _ => ""
+    }
+    let check_res: Result<Option<Token>, Error> = try {
+        with_timeout(std.time.millis(SHIELDED_STORE_TIMEOUT_MS)) {
+            try Store.mark_dead_if_unchanged(account, replaced_tok, rt, login_reason)
+        }
+    } catch {
+        std.tasks.Timeout {} => .Err(Error.TimedOut { detail: "timed out waiting for store lock" })
+    }
+    match check_res {
+        .Ok(latest_opt) => match latest_opt {
+            .None => return FlightResult { outcome: .Err(Error.LoginNeeded { account: safe_login_account(provider, account, .Some(replaced_tok.clone())), reason: "signed out during refresh" }) }
+            .Some(latest) if latest != replaced_tok => return FlightResult { outcome: .Ok(latest) }
+            .Some(_) => ()
+        }
+        .Err(_) => {
+            if !login_reason.is_empty() {
+                Store.mark_refresh_dead(account, rt, token_commit_fingerprint(replaced_tok), login_reason)
+            }
+        }
+    }
+    let final_err = if !login_reason.is_empty() {
+        Error.LoginNeeded { account: safe_login_account(provider, account, .Some(replaced_tok.clone())), reason: login_reason }
+    } else {
+        move ce.error
+    }
+    FlightResult { outcome: .Err(final_err) }
+}
+
+priv fn cas_save_refreshed(
+    account: str,
+    replaced_tok: Token,
+    next: Token,
+) -> (Option<Token>, bool) needs { Store } fails { Error } {
+    let wrote_ours = false
+    let saved = Store.update(account, { stored_opt =>
+        wrote_ours = false
+        match stored_opt {
+            .None => .Keep
+            .Some(s) if s != replaced_tok => .Keep
+            .Some(_) => {
+                wrote_ours = true
+                .Save { token: next.clone() }
+            }
+        }
+    })?
+    (saved, wrote_ours)
+}
+
+/// After a CAS store failure on a rotated refresh token, re-reads the store (bounded at 500 ms) to confirm `next` did not commit before scheduling best-effort revocation.
+priv fn orphan_if_uncommitted(
+    provider: Provider,
+    account: str,
+    next: Token,
+    rotated_refresh: bool,
+) -> Option<Token> needs { Store, std.tasks.Tasks } {
+    if !rotated_refresh || provider.revoke_url.is_empty() {
+        return .None
+    }
+    let check_res: Result<Option<Token>, Error> = try {
+        with_timeout(std.time.millis(500)) {
+            try Store.load(account)
+        }
+    } catch {
+        std.tasks.Timeout {} => .Err(Error.TimedOut { detail: "timed out checking store state" })
+    }
+    match move check_res {
+        .Ok(.None) => .Some(next.clone())
+        .Ok(.Some(cur)) => {
+            let (next_sec, _) = revocation_target_secret(next)
+            let (cur_sec, _) = revocation_target_secret(cur)
+            if next_sec != cur_sec { .Some(next.clone()) } else { .None }
+        }
+        // Ambiguous: cannot confirm `next` was not committed, so avoid destroying a potentially saved token.
+        .Err(_) => .None
+    }
+}
+
+/// Runs the token refresh HTTP request and atomic full-Token CAS store update (bounded on store lock acquisition).
+/// Invoked inside a deferred shielded `scope` so cancellation of the caller's scope does not drop a rotated refresh token.
+/// Any orphaned token to best-effort revoke after a lost CAS is returned in `orphan_to_revoke` so revocation runs only after the refresh lock is released and waiting followers are notified.
+priv fn execute_and_save_refresh(
+    provider: Provider,
+    account: str,
+    replaced_tok: Token,
+    rt: Secret,
+    timeout_ms: u64,
+) -> LeadOutcome needs { Store, http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let refreshed_res = try refresh_token_request_classified(provider, rt, replaced_tok, timeout_ms)
+    let refreshed = match move refreshed_res {
+        .Ok(tok) => move tok
+        .Err(ce) => return LeadOutcome { flight: handle_failed_refresh_atomic(provider, account, replaced_tok, rt, move ce) }
+    }
+    // Preserve the previous refresh token when the server omits it.
+    let returned_id = refreshed.id.clone()
+    let rotated_refresh = match refreshed.refresh {
+        .Some(ref_rt) => !ref_rt.is_empty() && ref_rt != rt
+        .None => false
+    }
+    let next = Token {
+        refresh: match refreshed.refresh {
+            .Some(new_rt) => .Some(new_rt)
+            .None => .Some(rt.clone())
+        },
+        id: .None,
+        ..refreshed
+    }
+    // Full Token CAS inside a bounded store-lock timeout so a wedged external lock cannot hang forever.
+    let saved_res: Result<(Option<Token>, bool), Error> = try {
+        with_timeout(std.time.millis(SHIELDED_STORE_TIMEOUT_MS)) {
+            try cas_save_refreshed(account, replaced_tok, next)
+        }
+    } catch {
+        std.tasks.Timeout {} => .Err(Error.TimedOut { detail: "timed out waiting for store lock" })
+    }
+    match move saved_res {
+        .Err(e) => LeadOutcome {
+            flight: FlightResult { outcome: .Err(e) },
+            orphan_to_revoke: orphan_if_uncommitted(provider, account, next, rotated_refresh),
+        }
+        .Ok((.None, _)) => {
+            // Concurrent logout removed the record while this refresh was in flight: best-effort revoke the newly minted token after releasing locks and notifying followers so a rotated grant does not stay live at the server.
+            LeadOutcome {
+                flight: FlightResult { outcome: .Err(Error.LoginNeeded { account: safe_login_account(provider, account, .Some(replaced_tok.clone())), reason: "signed out during refresh" }) },
+                orphan_to_revoke: if !provider.revoke_url.is_empty() { .Some(next) } else { .None },
+            }
+        }
+        .Ok((.Some(final_tok), wrote_ours)) => {
+            if wrote_ours {
+                let rep_hash = secret_sha256_hex(replaced_tok.access)
+                let new_hash = token_commit_fingerprint(final_tok)
+                // Fail closed if cross-process `.state` coordination cannot be updated (e.g. tampering mid-refresh); the new token is already durably saved in the store.
+                if (try Store.record_refresh_commit(account, rep_hash, new_hash)) is .Err(e) {
+                    return LeadOutcome { flight: FlightResult { outcome: .Err(e) } }
+                }
+                LeadOutcome {
+                    flight: FlightResult {
+                        outcome: .Ok(Token { id: returned_id, ..final_tok }),
+                        refreshed_access_hash: .Some(rep_hash),
+                    },
+                }
+            } else {
+                // Concurrent sign-in replaced the record while this refresh was in flight: only best-effort revoke when the server actually rotated the refresh token and its revocation target differs from the winning record's target (never revoke an un-rotated prior refresh token, which on non-rotating IdPs such as Google can tear down the new sign-in's grant).
+                let orphan: Option<Token> = if rotated_refresh && !provider.revoke_url.is_empty() {
+                    let (next_sec, _) = revocation_target_secret(next)
+                    let (win_sec, _) = revocation_target_secret(final_tok)
+                    if next_sec != win_sec { .Some(next) } else { .None }
+                } else {
+                    .None
+                }
+                LeadOutcome {
+                    flight: FlightResult { outcome: .Ok(final_tok) },
+                    orphan_to_revoke: orphan,
+                }
+            }
+        }
+    }
+}
+
+priv fn load_account_or_fail(provider: Provider, account: str) -> Token needs { Store } fails { Error } {
+    match Store.load(account)? {
+        .Some(cur) => cur
+        .None => fail Error.LoginNeeded { account: safe_login_account(provider, account, .None), reason: "no stored login" }
+    }
+}
+
+priv fn peer_commit_matches(commit: RefreshCommit, epoch_before: Option<u64>, cur: Token, goal: RefreshGoal) -> bool {
+    let .Some(eb) = epoch_before else {
+        return false
+    }
+    if commit.gen <= eb || commit.new_hash.is_empty() {
+        return false
+    }
+    if commit.new_hash != token_commit_fingerprint(cur) {
+        return false
+    }
+    match goal {
+        .Proactive => true
+        .Refused { access } => commit.replaced_hash == secret_sha256_hex(access) || cur.access != access
+    }
+}
+
+priv fn preflight_failure(move err: Error) -> LeadOutcome {
+    let cancelled_before_send = err is .Cancelled && std.tasks.scope_cancelled()
+    LeadOutcome { flight: FlightResult { outcome: .Err(err), cancelled_before_send } }
+}
+
+/// Executes a single-flight refresh as the elected leader.
+/// Lock order: per-account refresh lock -> store file lock (only inside `check_writable` and post-network CAS/dead-marking, never during HTTP) -> `RefreshHub` mutex.
+priv fn lead_refresh(
+    provider: Provider,
+    account: str,
+    goal: RefreshGoal,
+    timeout_ms: u64,
+    epoch_before: Option<u64>,
+) -> LeadOutcome needs { Store, http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let lock_handle = match try Store.lock_refresh(account) {
+        .Ok(h) => h
+        .Err(e) => return preflight_failure(move e)
+    }
+    defer Store.unlock_refresh(lock_handle)
+
+    // Re-check store under the per-account refresh lock in case another process already refreshed it.
+    let cur = match try load_account_or_fail(provider, account) {
+        .Ok(t) => move t
+        .Err(e) => return preflight_failure(move e)
+    }
+    if token_will_do(cur, goal, std.sys.Clock.wall()) {
+        return LeadOutcome { flight: FlightResult { outcome: .Ok(cur) } }
+    }
+    let commit = match try Store.read_refresh_commit(account) {
+        .Ok(c) => move c
+        .Err(e) => return preflight_failure(move e)
+    }
+    if peer_commit_matches(commit, epoch_before, cur, goal) {
+        return LeadOutcome {
+            flight: FlightResult {
+                outcome: .Ok(cur),
+                refreshed_access_hash: .Some(commit.replaced_hash),
+            },
+        }
+    }
+    let rt = match cur.refresh {
+        .Some(r) if !r.is_empty() => r
+        _ => return LeadOutcome {
+            flight: FlightResult {
+                outcome: .Err(Error.LoginNeeded { account: safe_login_account(provider, account, .Some(cur.clone())), reason: "token needs refresh but has no refresh token" }),
+            },
+        }
+    }
+    if Store.is_refresh_dead(account, rt, token_commit_fingerprint(cur)) is .Some(reason) {
+        return LeadOutcome { flight: FlightResult { outcome: .Err(Error.LoginNeeded { account: safe_login_account(provider, account, .Some(cur.clone())), reason }) } }
+    }
+    // Verify store writability before sending the refresh token so a rotated token is never lost.
+    if (try Store.check_writable()) is .Err(e) {
+        return preflight_failure(move e)
+    }
+    if std.tasks.scope_cancelled() {
+        return preflight_failure(Error.Cancelled)
+    }
+
+    // Shield the HTTP refresh and bounded store commit from caller cancellation so a rotated refresh token is always saved on disk; `defer` masks parent cancellation so the inner `scope` runs uncancelled.
+    let shielded_res = LeadOutcome { flight: FlightResult { outcome: .Err(.Cancelled) } }
+    {
+        defer {
+            scope {
+                shielded_res = execute_and_save_refresh(provider, account, cur, rt, timeout_ms)
+            }
+        }
+    }
+    shielded_res
+}
+
+priv fn accept_flight_result(
+    move received: FlightResult,
+    goal: RefreshGoal,
+) -> Option<Token> needs { std.sys.Clock } fails { Error } {
+    match move received.outcome {
+        .Ok(tok) => {
+            let now = std.sys.Clock.wall()
+            if received.refreshed_access_hash is .Some(_) && tok.expires is .Some(exp) && exp <= now {
+                // Keep the stored rotation, but never issue an expired credential or spin on another short grant.
+                fail Error.TimedOut { detail: "refreshed access token expired before delivery" }
+            }
+            if token_will_do(tok, goal, now) {
+                return .Some(tok.clone())
+            }
+            // Accept a freshly committed refresh once: for Proactive (even if server returned a short <=60s token) or for Refused when the leader genuinely refreshed that exact refused access token or committed a different access token.
+            match goal {
+                .Proactive => if received.refreshed_access_hash is .Some(_) { return .Some(tok.clone()) }
+                .Refused { access } => if received.refreshed_access_hash is .Some(h)
+                    && (h == secret_sha256_hex(access) || tok.access != access) {
+                    return .Some(tok.clone())
+                }
+            }
+            .None
+        }
+        .Err(err) => fail err
+    }
+}
+
+priv fn follower_wait_result(
+    wait_ch: std.sync.Channel<FlightResult>,
+    goal: RefreshGoal,
+) -> Option<Token> needs { std.sys.Clock } fails { Error } {
+    let received = match try wait_ch.recv() {
+        .Ok(res) => move res
+        .Err(_) => {
+            if std.tasks.scope_cancelled() { fail Error.Cancelled }
+            fail Error.Protocol { detail: "refresh ended without a result" }
+        }
+    }
+    if std.tasks.scope_cancelled() { fail Error.Cancelled }
+    if received.cancelled_before_send { return .None }
+    accept_flight_result(move received, goal)?
+}
+
+priv fn get_or_refresh(
+    provider: Provider,
+    account: str,
+    goal: RefreshGoal,
+    timeout_ms: u64,
+) -> Token needs { Store, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    validate_provider_urls(provider)?
+    loop {
+        // Record cross-process refresh epoch before loading so a concurrent peer commit is never missed.
+        let epoch_before = Store.refresh_epoch(account)
+        // Fast path: a token that will do returns immediately without acquiring any lock or waiting.
+        let cur = load_account_or_fail(provider, account)?
+        if token_will_do(cur, goal, std.sys.Clock.wall()) {
+            return cur
+        }
+        if std.tasks.scope_cancelled() {
+            fail Error.Cancelled
+        }
+
+        let wait_ch = std.sync.Channel.new<FlightResult>(1u64)
+        defer std.sync.Channel.release(move wait_ch)
+        let flight_id = Store.refresh_join(account, move wait_ch.sink())
+        if flight_id == 0u64 {
+            if follower_wait_result(wait_ch, goal)? is .Some(tok) {
+                return tok
+            }
+            continue
+        }
+
+        // Leader: always notify all waiting followers before returning (and before any best-effort orphan revocation), and apply the same goal check so CAS loss or failed refresh against a non-satisfying concurrent save retries cleanly.
+        let lead = lead_refresh(provider, account, goal, timeout_ms, epoch_before)
+        Store.refresh_finish(flight_id, lead.flight)
+        if lead.orphan_to_revoke is .Some(orphan) {
+            revoke_token_shielded_bounded(provider, orphan, timeout_ms)
+        }
+        if std.tasks.scope_cancelled() {
+            fail Error.Cancelled
+        }
+        if accept_flight_result(move lead.flight, goal)? is .Some(tok) {
+            return tok
+        }
+    }
+}
+
+/// Returns the stored token for `account`, refreshing it first when it is within 60 seconds of expiry.
+pub fn token(
+    provider: Provider,
+    account: str,
+) -> Token needs { Store, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    get_or_refresh(provider, account, .Proactive, DEFAULT_TOKEN_TIMEOUT_MS)?
+}
+
+/// Like `token`, with a custom time limit `timeout_ms` for the refresh HTTP request.
+pub fn token_with(
+    provider: Provider,
+    account: str,
+    timeout_ms: u64,
+) -> Token needs { Store, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    get_or_refresh(provider, account, .Proactive, timeout_ms)?
+}
+
+/// Returns a usable token after a server refused `refused`: returns the stored token immediately if it is already a different one, otherwise refreshes once.
+pub fn renew(
+    provider: Provider,
+    account: str,
+    refused: Secret,
+) -> Token needs { Store, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    get_or_refresh(provider, account, .Refused { access: refused.clone() }, DEFAULT_TOKEN_TIMEOUT_MS)?
+}
+
+/// Like `renew`, with a custom time limit `timeout_ms` for the refresh HTTP request.
+pub fn renew_with(
+    provider: Provider,
+    account: str,
+    refused: Secret,
+    timeout_ms: u64,
+) -> Token needs { Store, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    get_or_refresh(provider, account, .Refused { access: refused.clone() }, timeout_ms)?
+}

@@ -1,0 +1,88 @@
+/// Stage 3 tests for RFC 7009 logout and token revocation (criteria 14, 16).
+namespace login
+
+test "logout revokes refresh token when present, falls back to access token, and removes local record" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-logout-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store_path = tmp.join("auth.json")?
+
+        with_scripted_server([
+            .Response { status: 200u16, headers: [], body: "" },
+            .Response { status: 200u16, headers: [], body: "" },
+        ]) { srv =>
+            let prov = Provider {
+                token_url: srv.url("/token"),
+                revoke_url: srv.url("/revoke"),
+                client_id: "cli-1",
+                client_secret: .Some(Secret.new("revoke-secret-1")),
+                secret_in: .Basic,
+            }
+            provide { FileStore(store_path) } {
+                Store.save("with-rt", Token { access: Secret.new("acc-1"), refresh: .Some(Secret.new("rt-1")) })?
+                Store.save("access-only", Token { access: Secret.new("acc-only-2") })?
+
+                logout(prov, "with-rt")?
+                assert Store.load("with-rt")? is .None
+
+                logout(prov, "access-only")?
+                assert Store.load("access-only")? is .None
+
+                // Logging out a missing account sends nothing and succeeds.
+                logout(prov, "absent")?
+
+                let reqs = srv.requests()
+                assert reqs.len() == 2u64
+                assert reqs[0].target == "/revoke"
+                assert reqs[0].header("Connection") == .Some("close")
+                assert reqs[0].header("Authorization") is .Some(h) && h.starts_with("Basic ")
+                assert reqs[0].form_param("token") == .Some("rt-1")
+                assert reqs[0].form_param("token_type_hint") == .Some("refresh_token")
+
+                assert reqs[1].target == "/revoke"
+                assert reqs[1].header("Connection") == .Some("close")
+                assert reqs[1].form_param("token") == .Some("acc-only-2")
+                assert reqs[1].form_param("token_type_hint") == .Some("access_token")
+            }
+        }?
+    }
+}
+
+test "logout removes local record even when revocation fails, and skips network when revoke_url is empty" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(local_http_config()) } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-login-logout2-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store_path = tmp.join("auth.json")?
+
+        with_scripted_server([
+            .Response { status: 500u16, headers: [], body: "internal error" },
+        ]) { srv =>
+            let prov_fail = Provider {
+                token_url: srv.url("/token"),
+                revoke_url: srv.url("/revoke"),
+                client_id: "cli-1",
+            }
+            let prov_none = Provider {
+                token_url: srv.url("/token"),
+                revoke_url: "",
+                client_id: "cli-1",
+            }
+            provide { FileStore(store_path) } {
+                Store.save("a", Token { access: Secret.new("secret-acc-a"), refresh: .Some(Secret.new("secret-rt-a")) })?
+                let res = try logout(prov_fail, "a")
+                assert res is .Err(.RevokeFailed { .. })
+                if res is .Err(e) {
+                    assert_no_secret(std.text.show(e), ["secret-acc-a", "secret-rt-a"])
+                }
+                // Record MUST still be removed even though revocation failed.
+                assert Store.load("a")? is .None
+
+                // Without revoke_url, record goes without any HTTP request.
+                Store.save("b", Token { access: Secret.new("secret-acc-b") })?
+                logout(prov_none, "b")?
+                assert Store.load("b")? is .None
+                assert srv.request_count() == 1u64
+            }
+        }?
+    }
+}
